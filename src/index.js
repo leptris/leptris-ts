@@ -4,7 +4,7 @@
 // evaluation. Documents live in the wasm registry addressed by an
 // integer id; load/close bracket their lifetime.
 
-export const VERSION = "1.9.441";
+export const VERSION = "1.9.454";
 
 export class XmlError extends Error {
   constructor(message, line, column) {
@@ -521,4 +521,504 @@ export async function schematronValid(schId, docId) {
 export async function schematronValidate(schId, docId) {
   await init();
   return schematronValidateSync(schId, docId);
+}
+
+/* ---- canonicalization face (leptris-ts#105) ------------------------
+ * Byte-parity with the native Document#canonicalize faces. */
+
+/** C14N version: "1.0" (default) or "1.1" (numbers 0/1 pass
+ * through). */
+function c14nVersion(version) {
+  if (version == null) return 0;
+  if (version === "1.0") return 0;
+  if (version === "1.1") return 1;
+  if (version === 0 || version === 1) return version;
+  throw new XmlError('c14n version must be "1.0" or "1.1"', 0, 0);
+}
+
+/* Build the NULL-terminated char** the engine's inclusive-prefix
+ * parameter expects, in wasm memory. Returns {arr, encs} (null when
+ * unused) — free both in the caller. */
+function encPrefixArray(prefixes) {
+  if (!prefixes || !prefixes.length) return null;
+  const arr = theMod._malloc((prefixes.length + 1) * 4);
+  if (!arr) throw new XmlError("allocation failed", 0, 0);
+  const encs = prefixes.map((p) => enc(String(p)));
+  for (let i = 0; i < encs.length; i++) {
+    theMod.HEAPU32[(arr >> 2) + i] = encs[i];
+  }
+  theMod.HEAPU32[(arr >> 2) + encs.length] = 0;
+  return { arr, encs };
+}
+
+function freePrefixArray(handle) {
+  if (!handle) return;
+  for (const e of handle.encs) theMod._free(e);
+  theMod._free(handle.arr);
+}
+
+/** Canonical XML (C14N) form of a document. Options (all optional):
+ * version "1.0" (default) | "1.1"; exclusive (mode, default false);
+ * inclusiveNamespaces: prefixes to fold into exclusive output;
+ * withComments (default false). Throws XmlError on failure. */
+export function canonicalizeSync(id, options = {}) {
+  requireInitialized();
+  const version = c14nVersion(options.version);
+  const mode = options.exclusive ? 1 : 0;
+  const prefixes = encPrefixArray(options.inclusiveNamespaces);
+  try {
+    const ptr = theMod._leptris_wasm_c14n(
+      id, version, mode, prefixes ? prefixes.arr : 0,
+      options.withComments ? 1 : 0);
+    if (!ptr) {
+      throw new XmlError(lastErrorMessage("canonicalize failed"), 0, 0);
+    }
+    return readStr(ptr, true);
+  } finally {
+    freePrefixArray(prefixes);
+  }
+}
+
+export async function canonicalize(id, options) {
+  await init();
+  return canonicalizeSync(id, options);
+}
+
+/* ---- tree diff face (leptris-ts#105) -------------------------------
+ * Digest-pruned ordered edit script. Diffs live in their own wasm
+ * registry addressed by integer ids (16 live diffs); instances are
+ * documents already loaded with load(). */
+
+/** Compute the diff between two loaded documents. Options:
+ * ignoreWs (treats whitespace-only text nodes as absent). Returns
+ * the diff id. Throws XmlError on stale document ids. */
+export function diffOpenSync(docA, docB, options = {}) {
+  requireInitialized();
+  const id = theMod._leptris_wasm_diff_open(
+    docA, docB, options.ignoreWs ? 1 : 0);
+  if (!id) {
+    throw new XmlError(
+      lastErrorMessage("diff: invalid document id or registry exhausted"),
+      0, 0);
+  }
+  return id;
+}
+
+/** The op list: [{type, name, path, before, after}] in document
+ * order — the ruby Diff#ops shape ("insert" | "delete" |
+ * "update_text" | "update_attr"). */
+export function diffOpsSync(diffId) {
+  requireInitialized();
+  const ptr = theMod._leptris_wasm_diff_ops(diffId);
+  if (!ptr) {
+    throw new XmlError("diff ops failed (invalid diff id)", 0, 0);
+  }
+  return JSON.parse(readStr(ptr, true));
+}
+
+/** The engine's line-per-op serialization ("" when identical). */
+export function diffSerializeSync(diffId) {
+  requireInitialized();
+  const ptr = theMod._leptris_wasm_diff_serialize(diffId);
+  if (!ptr) {
+    throw new XmlError("diff serialize failed (invalid diff id)", 0, 0);
+  }
+  return readStr(ptr, true);
+}
+
+/** Free a diff handle; the id is stale afterwards. */
+export function diffCloseSync(diffId) {
+  requireInitialized();
+  theMod._leptris_wasm_diff_close(diffId);
+}
+
+export async function diffOpen(docA, docB, options) {
+  await init();
+  return diffOpenSync(docA, docB, options);
+}
+export async function diffOps(diffId) {
+  await init();
+  return diffOpsSync(diffId);
+}
+export async function diffSerialize(diffId) {
+  await init();
+  return diffSerializeSync(diffId);
+}
+export async function diffClose(diffId) {
+  await init();
+  return diffCloseSync(diffId);
+}
+
+/* ---- descriptor plan walk face (leptris-ts#105) --------------------
+ * The engine's #1039 tree-shaped materialization: compile a plan
+ * tree once, then materialize whole subtrees in one native pass.
+ * The spec shape mirrors the ruby binding's Descriptor.build hash;
+ * the walk result mirrors ruby PlanValue#to_ruby:
+ *   element    -> {kind:"element", name, type_tag,
+ *                  attributes, children}
+ *   collection -> bare array
+ *   callback   -> {value, position, type_tag}
+ *   scalar/raw -> the typed value (type integer|float|boolean
+ *                  casts; unparseable source falls back to the
+ *                  string — ruby's lenient semantics). */
+
+const PLAN_KINDS = {
+  scalar: 1,
+  collection: 2,
+  nested: 3,
+  raw: 4,
+  content: 5,
+  callback: 6,
+  wildcard: 7,
+};
+const PLAN_NS_FORMS = { none: 0, any: 2, unqualified: 3 };
+const PLAN_FLAGS = {
+  mixed_content: 0x1,
+  ordered: 0x2,
+  cdata: 0x4,
+  ns_lenient: 0x8,
+  order_spine: 0x10,
+};
+const PLAN_TYPES = { string: 0, integer: 1, float: 2, boolean: 3 };
+
+/* The compiled plan's JS-side row table (for attribute typing at
+ * walk time); plan ids -> flattened plans. */
+const planRows = new Map();
+
+/** Flattens the nested spec tree into the engine's flat plans
+ * array (child rows reference plans by index). Identity-memoized
+ * (leptris#1743): each unique plan object flattens once and shared
+ * rows reference one index; a cycle throws. Returns the root
+ * index (always 0). */
+function flattenPlan(tree, plans, memo) {
+  const hit = memo.get(tree);
+  if (hit !== undefined) {
+    if (hit === "in-progress") {
+      throw new XmlError(
+        "plan tree contains a cycle — the plan graph must be a DAG",
+        0, 0);
+    }
+    return hit;
+  }
+  if (!tree || typeof tree !== "object") {
+    throw new XmlError("plan spec must be an object with a name", 0, 0);
+  }
+  if (typeof tree.name !== "string") {
+    throw new XmlError("plan spec rows require a name", 0, 0);
+  }
+  memo.set(tree, "in-progress");
+  const row = { ...tree };
+  plans.push(row);
+  const index = plans.length - 1;
+  // Ruby parity (Descriptor.flatten_plan): the finished index is
+  // memoized BEFORE the children recurse, so a self-referential
+  // plan tree folds to a shared index instead of raising — the
+  // engine's pool is static and walks data, not the plan graph.
+  memo.set(tree, index);
+  row.children = (row.children || []).map((child) => {
+    if (child.kind === "nested" || child.kind === "ordered_deferred") {
+      return {
+        ...child,
+        child_plan_index: flattenPlan(child.plan, plans, memo),
+      };
+    }
+    return child;
+  });
+  return index;
+}
+
+function planKindCode(row) {
+  const kind = row.kind == null ? "scalar" : row.kind;
+  const code = PLAN_KINDS[kind];
+  if (code === undefined) {
+    throw new XmlError(
+      `plan row kind must be one of ${Object.keys(PLAN_KINDS).join("|")}, ` +
+        `got ${JSON.stringify(kind)}`, 0, 0);
+  }
+  return code;
+}
+
+function planTypeTagCode(row) {
+  if (row.type !== undefined) {
+    const code = PLAN_TYPES[row.type];
+    if (code === undefined) {
+      throw new XmlError(
+        `plan row type must be one of ${Object.keys(PLAN_TYPES).join("|")}` +
+          ` or a numeric type_tag, got ${JSON.stringify(row.type)}`, 0, 0);
+    }
+    return code;
+  }
+  return row.type_tag || 0;
+}
+
+function planNsFormCode(ns) {
+  if (ns == null || ns === "none") return { form: 0, uri: null };
+  if (typeof ns === "string") {
+    const form = PLAN_NS_FORMS[ns];
+    if (form === undefined) {
+      throw new XmlError(
+        `plan ns must be "none"|"any"|"unqualified" or {exact}, ` +
+          `got ${JSON.stringify(ns)}`, 0, 0);
+    }
+    return { form, uri: null };
+  }
+  if (typeof ns === "object" && typeof ns.exact === "string") {
+    return { form: 1, uri: ns.exact };
+  }
+  throw new XmlError(
+    `plan ns must be "none"|"any"|"unqualified" or {exact}, got ` +
+      `${JSON.stringify(ns)}`, 0, 0);
+}
+
+function planFlagsCode(flags) {
+  if (!flags) return 0;
+  let code = 0;
+  for (const f of flags) {
+    const bit = PLAN_FLAGS[f];
+    if (bit === undefined) {
+      throw new XmlError(
+        `plan flags must be one of ${Object.keys(PLAN_FLAGS).join("|")}, ` +
+          `got ${JSON.stringify(f)}`, 0, 0);
+    }
+    code |= bit;
+  }
+  return code;
+}
+
+/* ruby's when:+ vocabulary: {attr: value} or [[attr, value], ...]. */
+function planPredicates(row) {
+  const preds = row.when;
+  if (!preds) return [];
+  const pairs =
+    !Array.isArray(preds) && typeof preds === "object"
+      ? Object.entries(preds)
+      : preds;
+  if (!Array.isArray(pairs)) {
+    throw new XmlError(
+      "plan when must be an object or [attr, value] pairs", 0, 0);
+  }
+  for (const pair of pairs) {
+    if (!Array.isArray(pair) || pair.length !== 2 || pair[1] == null) {
+      throw new XmlError(
+        "plan when pairs must be [attr, value] with non-nil values", 0, 0);
+    }
+  }
+  return pairs;
+}
+
+/** Compile a descriptor plan (the ruby Descriptor.build spec shape).
+ * Rows: {name, kind, type, when, ns, nsPrefix, plan?, type_tag?}.
+ * Returns the plan id (16 live plans); the spec's row table is
+ * retained for attribute typing at walk time. Throws XmlError on
+ * an invalid spec. */
+export function planBuildSync(spec) {
+  requireInitialized();
+  const plans = [];
+  flattenPlan(spec, plans, new Map());
+  const specId = theMod._leptris_wasm_plan_spec_new();
+  if (!specId) {
+    throw new XmlError("plan spec registry exhausted", 0, 0);
+  }
+  const anchors = [];
+  const enc = (s) => {
+    if (s == null) return 0;
+    const bytes = new TextEncoder().encode(s);
+    const buf = theMod._malloc(bytes.length + 1);
+    if (!buf) throw new XmlError("allocation failed", 0, 0);
+    theMod.HEAPU8.set(bytes, buf);
+    theMod.HEAPU8[buf + bytes.length] = 0;
+    anchors.push(buf);
+    return buf;
+  };
+  try {
+    for (let i = 0; i < plans.length; i++) {
+      const p = plans[i];
+      const ns = planNsFormCode(p.ns);
+      const prefix = p.ns_prefix || (p.ns && p.ns.prefix);
+      const pi = theMod._leptris_wasm_plan_spec_add_plan(
+        specId, enc(p.name), ns.form, enc(ns.uri), enc(prefix),
+        planFlagsCode(p.flags));
+      if (pi !== i) throw new XmlError("plan spec add_plan failed", 0, 0);
+      const attrs = p.attributes || [];
+      for (let j = 0; j < attrs.length; j++) {
+        const row = attrs[j];
+        const rowNs = planNsFormCode(row.ns);
+        const ri = theMod._leptris_wasm_plan_spec_add_attr(
+          specId, i, enc(row.name), planKindCode(row),
+          planTypeTagCode(row), rowNs.form, enc(rowNs.uri),
+          enc(row.ns_prefix || (row.ns && row.ns.prefix)));
+        if (ri !== j) throw new XmlError("plan spec add_attr failed", 0, 0);
+        planPredicates(row).forEach(([name, value], k) => {
+          const ki = theMod._leptris_wasm_plan_spec_add_predicate(
+            specId, i, 1, j, enc(String(name)), enc(String(value)));
+          if (ki !== k) {
+            throw new XmlError("plan spec add_predicate failed", 0, 0);
+          }
+        });
+      }
+      const children = p.children || [];
+      for (let j = 0; j < children.length; j++) {
+        const row = children[j];
+        const rowNs = planNsFormCode(row.ns);
+        const ri = theMod._leptris_wasm_plan_spec_add_child(
+          specId, i, enc(row.name), planKindCode(row),
+          planTypeTagCode(row),
+          row.child_plan_index != null ? row.child_plan_index : -1,
+          rowNs.form,
+          row.kind === "wildcard" && "ns" in row ? 1 : 0,
+          enc(rowNs.uri), enc(row.ns_prefix || (row.ns && row.ns.prefix)));
+        if (ri !== j) throw new XmlError("plan spec add_child failed", 0, 0);
+        planPredicates(row).forEach(([name, value], k) => {
+          const ki = theMod._leptris_wasm_plan_spec_add_predicate(
+            specId, i, 0, j, enc(String(name)), enc(String(value)));
+          if (ki !== k) {
+            throw new XmlError("plan spec add_predicate failed", 0, 0);
+          }
+        });
+      }
+    }
+    const planId = theMod._leptris_wasm_plan_build(specId);
+    if (!planId) {
+      throw new XmlError(lastErrorMessage("plan build failed"), 0, 0);
+    }
+    planRows.set(planId, plans);
+    return planId;
+  } finally {
+    for (const a of anchors) theMod._free(a);
+    // plan_build consumed the slot on both paths; this is a no-op
+    // then, and releases on the throw paths above.
+    theMod._leptris_wasm_plan_spec_free(specId);
+  }
+}
+
+/** Free a compiled plan; the id is stale afterwards. */
+export function planCloseSync(planId) {
+  requireInitialized();
+  theMod._leptris_wasm_plan_close(planId);
+  planRows.delete(planId);
+}
+
+/* Attribute values come back as strings from the walk; apply the
+ * row's type tag with ruby's cast_attribute semantics. */
+function castAttribute(value, tag) {
+  if (tag === 1) {
+    const m = /^[-+]?\d+$/.exec(String(value).trim());
+    return m ? Number(value) : value;
+  }
+  if (tag === 2) {
+    const n = Number(value);
+    return value !== "" && Number.isFinite(n) ? n : value;
+  }
+  if (tag === 3) {
+    if (value === "true" || value === "1") return true;
+    if (value === "false" || value === "0") return false;
+    return value;
+  }
+  return value;
+}
+
+function castAttributes(attributes, plan) {
+  const rows = (plan && plan.attributes) || [];
+  const out = {};
+  for (const [k, v] of Object.entries(attributes)) {
+    const row = rows.find((r) => r.name === k);
+    out[k] = row ? castAttribute(v, planTypeTagCode(row)) : v;
+  }
+  return out;
+}
+
+/* The producing row of a child value: single-row plans skip the
+ * name probe (ruby's fast path); multi-row plans look the wire
+ * name up. Returns the nested plan index, or null. */
+function childPlanIndexFor(value, plan) {
+  if (!plan || !Array.isArray(plan.children) || !plan.children.length) {
+    return null;
+  }
+  const rows = plan.children;
+  const row =
+    rows.length === 1 ? rows[0] : rows.find((r) => r.name === value.name);
+  if (!row || row.child_plan_index == null || row.child_plan_index < 0) {
+    return null;
+  }
+  return row.child_plan_index;
+}
+
+/* Fold the C wire shape into the ruby to_ruby shape: collections
+ * collapse to bare arrays after member-plan threading; element
+ * attributes cast by the retained row table. */
+function decoratePlanValue(value, plans, planIndex) {
+  if (value === null || typeof value !== "object") return value;
+  if (value.kind === "collection") {
+    const memberPlan =
+      childPlanIndexFor(value, plans[planIndex]) ?? planIndex;
+    return value.items.map((item) =>
+      decoratePlanValue(item, plans, memberPlan));
+  }
+  if (value.kind === "element") {
+    const plan = plans[planIndex];
+    return {
+      kind: "element",
+      name: value.name,
+      type_tag: value.type_tag,
+      attributes: castAttributes(value.attributes || {}, plan),
+      children: (value.children || []).map((child) =>
+        decoratePlanValue(
+          child, plans, childPlanIndexFor(child, plan) ?? planIndex)),
+    };
+  }
+  return value; // callback {value, position, type_tag}
+}
+
+function planRowsFor(planId) {
+  const plans = planRows.get(planId);
+  if (!plans) throw new XmlError("invalid plan id", 0, 0);
+  return plans;
+}
+
+/** Walk a loaded document against the plan (the root plan applies
+ * to the context node: 0 = the document root, or a write-face
+ * element address). Throws XmlError on a stale plan/document id. */
+export function planWalkSync(planId, docId, ctx = 0) {
+  requireInitialized();
+  const plans = planRowsFor(planId);
+  const ptr = theMod._leptris_wasm_plan_walk(docId, ctx, planId);
+  if (!ptr) {
+    throw new XmlError(lastErrorMessage("plan walk failed"), 0, 0);
+  }
+  return decoratePlanValue(JSON.parse(readStr(ptr, true)), plans, 0);
+}
+
+/** Fused parse + walk (no document registry slot): source bytes ->
+ * the same result tree as planWalkSync on the parsed root. */
+export function planMaterializeSync(planId, source) {
+  requireInitialized();
+  const plans = planRowsFor(planId);
+  const { buf, len } = encBytes(source);
+  try {
+    const ptr = theMod._leptris_wasm_plan_materialize(buf, len, planId);
+    if (!ptr) {
+      throw new XmlError(
+        lastErrorMessage("plan materialize failed"), 0, 0);
+    }
+    return decoratePlanValue(JSON.parse(readStr(ptr, true)), plans, 0);
+  } finally {
+    theMod._free(buf);
+  }
+}
+
+export async function planBuild(spec) {
+  await init();
+  return planBuildSync(spec);
+}
+export async function planWalk(planId, docId, ctx) {
+  await init();
+  return planWalkSync(planId, docId, ctx);
+}
+export async function planMaterialize(planId, source) {
+  await init();
+  return planMaterializeSync(planId, source);
+}
+export async function planClose(planId) {
+  await init();
+  return planCloseSync(planId);
 }

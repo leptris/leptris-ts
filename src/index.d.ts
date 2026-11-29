@@ -191,3 +191,146 @@ export function schematronValidate(
   schemaId: number,
   docId: number,
 ): Promise<string | null>;
+
+/* ---- canonicalization (C14N) ---------------------------------------
+ * Byte-parity with the native Document#canonicalize faces. */
+
+export interface C14nOptions {
+  /** Canonical XML version: "1.0" (default) or "1.1". */
+  version?: "1.0" | "1.1";
+  /** Exclusive C14N mode (default false). */
+  exclusive?: boolean;
+  /** Namespace prefixes to fold into exclusive output. */
+  inclusiveNamespaces?: string[];
+  /** Preserve comments (default false). */
+  withComments?: boolean;
+}
+export function canonicalizeSync(id: number, options?: C14nOptions): string;
+export function canonicalize(
+  id: number,
+  options?: C14nOptions,
+): Promise<string>;
+
+/* ---- tree diff ------------------------------------------------------
+ * Digest-pruned ordered edit script. Diffs live in their own
+ * registry (16 live diffs); instances are documents already loaded
+ * with load(). */
+
+export interface DiffOptions {
+  /** Treat whitespace-only text nodes as absent. */
+  ignoreWs?: boolean;
+}
+export type DiffOpType = "insert" | "delete" | "update_text" | "update_attr";
+export interface DiffOp {
+  type: DiffOpType;
+  /** The attribute name (UPDATE_ATTR) or element name
+   * (INSERT/DELETE); "" for UPDATE_TEXT. */
+  name: string;
+  /** Root-relative path, e.g. "/r/i[2]". */
+  path: string;
+  before: string;
+  after: string;
+}
+export function diffOpenSync(docA: number, docB: number, options?: DiffOptions): number;
+export function diffOpen(docA: number, docB: number, options?: DiffOptions): Promise<number>;
+/** The op list in document order (empty for identical documents). */
+export function diffOpsSync(diffId: number): DiffOp[];
+export function diffOps(diffId: number): Promise<DiffOp[]>;
+/** The engine's line-per-op serialization. */
+export function diffSerializeSync(diffId: number): string;
+export function diffSerialize(diffId: number): Promise<string>;
+/** Free a diff handle; the id is stale afterwards. */
+export function diffCloseSync(diffId: number): void;
+export function diffClose(diffId: number): Promise<void>;
+
+/* ---- descriptor plan walk -------------------------------------------
+ * The engine's tree-shaped schema-descriptor materialization: the
+ * spec shape mirrors the ruby binding's Descriptor.build hash; the
+ * walk result mirrors ruby PlanValue#to_ruby. */
+
+export type PlanKind =
+  | "scalar"
+  | "collection"
+  | "nested"
+  | "raw"
+  | "content"
+  | "callback"
+  | "wildcard";
+export type PlanType = "string" | "integer" | "float" | "boolean";
+export type PlanNs = "none" | "any" | "unqualified" | { exact: string; prefix?: string };
+export type PlanFlags =
+  | "mixed_content"
+  | "ordered"
+  | "cdata"
+  | "ns_lenient"
+  | "order_spine";
+
+/** #1272 attribute predicate: AND across pairs. */
+export type PlanWhen = Record<string, string> | [string, string][];
+
+export interface PlanRowBase {
+  name: string;
+  kind?: PlanKind;
+  /** Value typing: the tag travels in the plan ABI and comes back
+   * cast in the walk result (unparseable source stays a string). */
+  type?: PlanType;
+  /** Raw host tag passthrough (0-255); ignored when `type` is set. */
+  type_tag?: number;
+  when?: PlanWhen;
+  ns?: PlanNs;
+  ns_prefix?: string;
+}
+export interface PlanAttrRow extends PlanRowBase {}
+export interface PlanChildRow extends PlanRowBase {
+  /** NESTED rows only: the (sub)tree this row recurses into. */
+  plan?: PlanSpec;
+}
+export interface PlanSpec {
+  name: string;
+  ns?: PlanNs;
+  ns_prefix?: string;
+  flags?: PlanFlags[];
+  attributes?: PlanAttrRow[];
+  children?: PlanChildRow[];
+}
+
+/** The walk result, mirroring ruby PlanValue#to_ruby: elements are
+ * objects, collections collapse to bare arrays, callbacks keep
+ * {value, position, type_tag}, scalars/RAW are the typed value. */
+export interface PlanElementValue {
+  kind: "element";
+  /** The producing row's wire_name; null on the walk root. */
+  name: string | null;
+  type_tag: number;
+  attributes: Record<string, string | number | boolean>;
+  children: PlanValue[];
+}
+export interface PlanCallbackValue {
+  value: string;
+  /** Source byte offset of the callback node (0 unknown). */
+  position: number;
+  type_tag: number;
+}
+export type PlanValue =
+  | string
+  | number
+  | boolean
+  | PlanElementValue
+  | PlanCallbackValue
+  | PlanValue[];
+
+/** Compile a descriptor plan (16 live plans). The spec's row table
+ * is retained for attribute typing at walk time. */
+export function planBuildSync(spec: PlanSpec): number;
+export function planBuild(spec: PlanSpec): Promise<number>;
+/** Walk a loaded document against the plan: the root plan applies
+ * to the context node (0 = the document root, or a write-face
+ * element address). */
+export function planWalkSync(planId: number, docId: number, ctx?: number): PlanElementValue;
+export function planWalk(planId: number, docId: number, ctx?: number): Promise<PlanElementValue>;
+/** Fused parse + walk (no document registry slot). */
+export function planMaterializeSync(planId: number, source: string): PlanElementValue;
+export function planMaterialize(planId: number, source: string): Promise<PlanElementValue>;
+/** Free a compiled plan; the id is stale afterwards. */
+export function planCloseSync(planId: number): void;
+export function planClose(planId: number): Promise<void>;
