@@ -120,3 +120,61 @@ detail; stale schema or document ids throw on the validating faces.
 `xsdBuiltinValid("xs:date", s)` / `xsdSimpleValid(id, name, s)`
 check lexical values without a document, returning `null` for an
 unknown type name.
+
+## Canonicalization, diff, and the descriptor plan walk
+
+The three faces the C/Ruby/Python bindings expose (leptris-ts#105),
+byte- and shape-parity with the native engine. Every face has a
+`Sync` twin (after `await init()`).
+
+```js
+import { load, close, canonicalize, diffOpen, diffOps, diffClose,
+         planBuild, planWalk, planMaterialize, planClose } from "leptris";
+
+// C14N — canonical XML for signatures/hashing. Options: version
+// ("1.0"/"1.1"), exclusive mode, inclusiveNamespaces, withComments.
+const doc = await load('<r xmlns:a="urn:a" b="2" a="1"/>');
+console.log(await canonicalize(doc));            // <r xmlns:a="urn:a" a="1" b="2"></r>
+console.log(await canonicalize(doc, { exclusive: true, inclusiveNamespaces: ["a"] }));
+
+// Diff — digest-pruned ordered edit script between two documents.
+const b = await load('<r xmlns:a="urn:a" a="1" b="3"/>');
+const diff = await diffOpen(doc, b, { ignoreWs: false });
+for (const op of await diffOps(diff))            // {type, name, path, before, after}
+  console.log(op.type, op.path, op.before, "->", op.after);
+await diffClose(diff);
+
+// Descriptor plan walk — materialize whole subtrees in one native
+// pass. The spec mirrors the ruby binding's Descriptor.build hash;
+// typed rows (integer/float/boolean) come back cast.
+const plan = await planBuild({
+  name: "catalog",
+  attributes: [{ name: "version", type: "float" }],
+  children: [{ name: "item", kind: "nested", plan: {
+    name: "item",
+    attributes: [{ name: "id", type: "integer" }],
+    children: [{ name: "price", type: "float" }] } }],
+});
+const tree = await planWalk(plan, doc);          // the to_ruby shape:
+// {kind:"element", name:null, type_tag:0, attributes:{version:2}, children:[...]}
+await planClose(plan);
+```
+
+C14N output is byte-identical with the native `Document#canonicalize`
+faces. Diff ops carry `type` (`insert` / `delete` / `update_text` /
+`update_attr`), `name`, root-relative `path`, and `before`/`after`
+payloads; `diffSerialize` returns the engine's line-per-op form.
+
+Plan rows: `scalar`, `collection` (repeated matches -> a bare
+array), `nested` (recurse via `plan`), `raw` (verbatim serialized
+subtree), `content` (mixed-content text runs; needs
+`flags: ["mixed_content"]`), `callback` (raw value + byte
+`position`), and `wildcard` (the remainder bucket; named rows win).
+Namespaces bind per row via `ns` (`"none"`, `"any"`,
+`"unqualified"`, or `{exact, prefix}`), predicates partition
+same-name rows via `when`, and the walk result mirrors ruby
+`PlanValue#to_ruby`: elements as `{kind, name, type_tag,
+attributes, children}`, collections as arrays, callbacks as
+`{value, position, type_tag}`, scalars typed by the row. The plan
+registries hold 16 live plans and 16 live diffs; documents stay
+capped at 64.
