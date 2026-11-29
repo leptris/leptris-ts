@@ -945,12 +945,13 @@ function childPlanIndexFor(value, plan) {
 
 /* Fold the C wire shape into the ruby to_ruby shape: collections
  * collapse to bare arrays after member-plan threading; element
- * attributes cast by the retained row table. */
+ * attributes cast by the retained row table. An unresolvable
+ * producing row passes no plan (ruby's child_plan_for_position
+ * nil), so nothing casts. */
 function decoratePlanValue(value, plans, planIndex) {
   if (value === null || typeof value !== "object") return value;
   if (value.kind === "collection") {
-    const memberPlan =
-      childPlanIndexFor(value, plans[planIndex]) ?? planIndex;
+    const memberPlan = childPlanIndexFor(value, plans[planIndex]);
     return value.items.map((item) =>
       decoratePlanValue(item, plans, memberPlan));
   }
@@ -963,7 +964,7 @@ function decoratePlanValue(value, plans, planIndex) {
       attributes: castAttributes(value.attributes || {}, plan),
       children: (value.children || []).map((child) =>
         decoratePlanValue(
-          child, plans, childPlanIndexFor(child, plan) ?? planIndex)),
+          child, plans, childPlanIndexFor(child, plan))),
     };
   }
   return value; // callback {value, position, type_tag}
