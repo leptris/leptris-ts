@@ -12,6 +12,7 @@
 
 #include "leptris.h"
 #include "leptris/error.h"
+#include "leptris/descriptor.h"
 
 #define LW_MAX_DOCS 64
 
@@ -602,4 +603,738 @@ char* leptris_wasm_schematron_validate(int id, int doc_id) {
     char* xml = leptris_document_serialize(svrl, NULL);
     leptris_document_free(svrl);
     return xml;
+}
+
+/* ---- canonicalization face (leptris-ts#105) ------------------------
+ * Byte-parity with the native Document#canonicalize faces: the
+ * engine's extended entry (version + mode + inclusive prefixes +
+ * comments toggle) covers the whole ruby surface. The engine string
+ * is copied out so the host frees with free_str without touching
+ * engine lifetimes. @p inclusive_ns_prefixes is a host-built
+ * NULL-terminated prefix array read only during the call (NULL when
+ * unused). NULL return = failure (leptris_wasm_last_error says why)
+ * or a stale document id. */
+char* leptris_wasm_c14n(int id, int version, int mode,
+                        const char** inclusive_ns_prefixes,
+                        int with_comments) {
+    LeptrisDocument doc = lw_doc_at(id);
+    if (!doc) return NULL;
+    char* out = leptris_c14n_canonicalize_ex(doc, version,
+                                             (LeptrisC14NMode)mode,
+                                             inclusive_ns_prefixes,
+                                             with_comments);
+    if (!out) return NULL;
+    char* copy = lw_strdup(out);
+    leptris_free_string(out);
+    return copy;
+}
+
+/* ---- tree diff face (leptris-ts#105) -------------------------------
+ * Digest-pruned ordered edit script between two registered
+ * documents (lane 17). Diffs live in their own registry addressed
+ * by 1-based ids (0 = failure), mirroring the schema registries;
+ * the op strings stay engine-owned inside the handle, so the host
+ * reads them through the accessor calls below and frees with
+ * diff_close. */
+
+#define LW_MAX_DIFFS 16
+
+static LeptrisDiff lw_diffs[LW_MAX_DIFFS];
+
+/* flags: LEPTRIS_DIFF_IGNORE_WS_TEXT (1) folds ws-only text away. */
+int leptris_wasm_diff_open(int doc_a, int doc_b, int flags) {
+    LeptrisDocument da = lw_doc_at(doc_a);
+    LeptrisDocument db = lw_doc_at(doc_b);
+    if (!da || !db) return 0;
+    for (int i = 0; i < LW_MAX_DIFFS; i++) {
+        if (lw_diffs[i]) continue;
+        LeptrisDiff d = leptris_diff(da, db, (LeptrisDiffFlags)flags, NULL);
+        if (!d) return 0;
+        lw_diffs[i] = d;
+        return i + 1;
+    }
+    return 0;
+}
+
+void leptris_wasm_diff_close(int id) {
+    if (id < 1 || id > LW_MAX_DIFFS) return;
+    if (lw_diffs[id - 1]) {
+        leptris_diff_free(lw_diffs[id - 1]);
+        lw_diffs[id - 1] = NULL;
+    }
+}
+
+static LeptrisDiff lw_diff_at(int id) {
+    if (id < 1 || id > LW_MAX_DIFFS) return NULL;
+    return lw_diffs[id - 1];
+}
+
+/* Op kinds as the ruby binding names them (Diff::OP_TYPES). */
+static const char* lw_diff_op_kind_name(int type) {
+    switch (type) {
+    case 1: return "insert";
+    case 2: return "delete";
+    case 3: return "update_text";
+    case 4: return "update_attr";
+    default: return "unknown";
+    }
+}
+
+/* The op list as a JSON array of {type, name, path, before, after}
+ * rows in document order — the ruby Diff#ops shape with string
+ * kinds. "[]" for an identical pair; NULL on a stale id or
+ * allocation failure. */
+char* leptris_wasm_diff_ops(int id) {
+    LeptrisDiff d = lw_diff_at(id);
+    if (!d) return NULL;
+    LwJson out = {NULL, 0, 0};
+    int ok = LW_JSON(&out, "[");
+    size_t n = ok ? leptris_diff_op_count(d) : 0;
+    for (size_t i = 0; ok && i < n; i++) {
+        ok = (i ? LW_JSON(&out, ",") : 1) &&
+             LW_JSON(&out, "{\"type\":") &&
+             lw_json_string(&out,
+                 lw_diff_op_kind_name((int)leptris_diff_op_type(d, i))) &&
+             LW_JSON(&out, ",\"name\":") &&
+             lw_json_nullable_string(&out, leptris_diff_op_name(d, i)) &&
+             LW_JSON(&out, ",\"path\":") &&
+             lw_json_nullable_string(&out, leptris_diff_op_path(d, i)) &&
+             LW_JSON(&out, ",\"before\":") &&
+             lw_json_nullable_string(&out, leptris_diff_op_before(d, i)) &&
+             LW_JSON(&out, ",\"after\":") &&
+             lw_json_nullable_string(&out, leptris_diff_op_after(d, i)) &&
+             LW_JSON(&out, "}");
+    }
+    if (!ok || !LW_JSON(&out, "]")) {
+        free(out.data);
+        return NULL;
+    }
+    return out.data;
+}
+
+/* The engine's line-per-op serialization. Copied out of the
+ * engine-owned buffer; NULL on a stale id or failure. */
+char* leptris_wasm_diff_serialize(int id) {
+    LeptrisDiff d = lw_diff_at(id);
+    if (!d) return NULL;
+    char* text = leptris_diff_serialize(d);
+    if (!text) return NULL;
+    char* copy = lw_strdup(text);
+    leptris_free_string(text);
+    return copy;
+}
+
+/* ---- descriptor plan walk face (leptris-ts#105) --------------------
+ * The #1039 tree-shaped materialization: hosts compile a plan tree
+ * once through the spec builder below, then walk whole subtrees in
+ * ONE native pass. Plans live in their own registry addressed by
+ * 1-based ids (16 live plans), mirroring the schema registries.
+ *
+ * Spec builder protocol (one crossing per row — compilation is
+ * one-time per descriptor, matching the bindings' build-once law):
+ * plan_spec_new hands out a spec slot, add_plan/add_attr/add_child
+ * append rows (returning 0-based indices), add_predicate attaches
+ * #1272 filters to a row, plan_build compiles into the registry and
+ * consumes the spec slot (also on failure — rebuild the spec to
+ * retry). Every string is deep-copied at the add_* call, so JS
+ * buffers can be freed immediately. The engine deep-copies again
+ * at leptris_plan_build; the spec's copies die with the spec. */
+
+#define LW_MAX_PLANS 16
+
+static LeptrisPlan lw_plans[LW_MAX_PLANS];
+
+static LeptrisPlan lw_plan_at(uint32_t id) {
+    if (id < 1 || id > LW_MAX_PLANS) return NULL;
+    return lw_plans[id - 1];
+}
+
+typedef struct {
+    char* wire_name;
+    char* expected_value;
+} LwPred;
+
+typedef struct {
+    char* wire_name;
+    int kind;
+    int type_tag;
+    int child_plan_index; /* child rows only */
+    int ns_form;
+    int pad0; /* child rows only (#1552 wildcard explicit-ns mark) */
+    char* ns_uri;
+    char* ns_prefix;
+    LwPred* preds;
+    int pred_count;
+    int pred_cap;
+} LwPlanRow;
+
+typedef struct {
+    char* element_name;
+    int ns_form;
+    char* ns_uri;
+    char* ns_prefix;
+    int flags;
+    LwPlanRow* attrs;
+    int attr_count;
+    int attr_cap;
+    LwPlanRow* children;
+    int child_count;
+    int child_cap;
+} LwSpecPlan;
+
+typedef struct {
+    LwSpecPlan* plans;
+    int plan_count;
+    int plan_cap;
+} LwSpec;
+
+static LwSpec* lw_specs[LW_MAX_PLANS];
+
+static LwSpec* lw_spec_at(uint32_t id) {
+    if (id < 1 || id > LW_MAX_PLANS) return NULL;
+    return lw_specs[id - 1];
+}
+
+static void lw_free_spec(LwSpec* s) {
+    if (!s) return;
+    for (int i = 0; i < s->plan_count; i++) {
+        LwSpecPlan* p = &s->plans[i];
+        free(p->element_name);
+        free(p->ns_uri);
+        free(p->ns_prefix);
+        for (int side = 0; side < 2; side++) {
+            LwPlanRow* rows = side ? p->children : p->attrs;
+            int count = side ? p->child_count : p->attr_count;
+            for (int j = 0; j < count; j++) {
+                free(rows[j].wire_name);
+                free(rows[j].ns_uri);
+                free(rows[j].ns_prefix);
+                for (int k = 0; k < rows[j].pred_count; k++) {
+                    free(rows[j].preds[k].wire_name);
+                    free(rows[j].preds[k].expected_value);
+                }
+                free(rows[j].preds);
+            }
+            free(rows);
+        }
+    }
+    free(s->plans);
+    free(s);
+}
+
+static LwPlanRow* lw_spec_row_append(LwPlanRow** rows, int* count, int* cap) {
+    if (*count == *cap) {
+        int next = *cap ? *cap * 2 : 4;
+        LwPlanRow* grown =
+            (LwPlanRow*)realloc(*rows, (size_t)next * sizeof(**rows));
+        if (!grown) return NULL;
+        *rows = grown;
+        *cap = next;
+    }
+    LwPlanRow* row = &(*rows)[*count];
+    memset(row, 0, sizeof(*row));
+    (*count)++;
+    return row;
+}
+
+uint32_t leptris_wasm_plan_spec_new(void) {
+    for (int i = 0; i < LW_MAX_PLANS; i++) {
+        if (lw_specs[i]) continue;
+        lw_specs[i] = (LwSpec*)calloc(1, sizeof(LwSpec));
+        return lw_specs[i] ? (uint32_t)(i + 1) : 0;
+    }
+    return 0;
+}
+
+/* Append one element plan; returns its 0-based index (the value
+ * child rows reference as child_plan_index), or -1 on failure. */
+int32_t leptris_wasm_plan_spec_add_plan(uint32_t spec_id,
+                                        const char* element_name,
+                                        int ns_form, const char* ns_uri,
+                                        const char* ns_prefix, int flags) {
+    LwSpec* s = lw_spec_at(spec_id);
+    if (!s || !element_name) return -1;
+    if (s->plan_count == s->plan_cap) {
+        int next = s->plan_cap ? s->plan_cap * 2 : 4;
+        LwSpecPlan* grown =
+            (LwSpecPlan*)realloc(s->plans, (size_t)next * sizeof(*s->plans));
+        if (!grown) return -1;
+        s->plans = grown;
+        s->plan_cap = next;
+    }
+    LwSpecPlan* p = &s->plans[s->plan_count];
+    memset(p, 0, sizeof(*p));
+    p->element_name = lw_strdup(element_name);
+    p->ns_form = ns_form;
+    p->ns_uri = ns_uri ? lw_strdup(ns_uri) : NULL;
+    p->ns_prefix = ns_prefix ? lw_strdup(ns_prefix) : NULL;
+    p->flags = flags;
+    s->plan_count++;
+    return p->element_name ? (int32_t)s->plan_count - 1 : -1;
+}
+
+/* Append an attribute row; returns its 0-based row index, or -1. */
+int32_t leptris_wasm_plan_spec_add_attr(uint32_t spec_id, int plan_index,
+                                        const char* wire_name, int kind,
+                                        int type_tag, int ns_form,
+                                        const char* ns_uri,
+                                        const char* ns_prefix) {
+    LwSpec* s = lw_spec_at(spec_id);
+    if (!s || !wire_name || plan_index < 0 || plan_index >= s->plan_count)
+        return -1;
+    LwPlanRow* row =
+        lw_spec_row_append(&s->plans[plan_index].attrs,
+                           &s->plans[plan_index].attr_count,
+                           &s->plans[plan_index].attr_cap);
+    if (!row) return -1;
+    row->wire_name = lw_strdup(wire_name);
+    row->kind = kind;
+    row->type_tag = type_tag;
+    row->ns_form = ns_form;
+    row->ns_uri = ns_uri ? lw_strdup(ns_uri) : NULL;
+    row->ns_prefix = ns_prefix ? lw_strdup(ns_prefix) : NULL;
+    return row->wire_name ? (int32_t)s->plans[plan_index].attr_count - 1 : -1;
+}
+
+/* Append a child row; returns its 0-based row index, or -1. */
+int32_t leptris_wasm_plan_spec_add_child(uint32_t spec_id, int plan_index,
+                                         const char* wire_name, int kind,
+                                         int type_tag, int child_plan_index,
+                                         int ns_form, int pad0,
+                                         const char* ns_uri,
+                                         const char* ns_prefix) {
+    LwSpec* s = lw_spec_at(spec_id);
+    if (!s || !wire_name || plan_index < 0 || plan_index >= s->plan_count)
+        return -1;
+    LwPlanRow* row =
+        lw_spec_row_append(&s->plans[plan_index].children,
+                           &s->plans[plan_index].child_count,
+                           &s->plans[plan_index].child_cap);
+    if (!row) return -1;
+    row->wire_name = lw_strdup(wire_name);
+    row->kind = kind;
+    row->type_tag = type_tag;
+    row->child_plan_index = child_plan_index;
+    row->ns_form = ns_form;
+    row->pad0 = pad0;
+    row->ns_uri = ns_uri ? lw_strdup(ns_uri) : NULL;
+    row->ns_prefix = ns_prefix ? lw_strdup(ns_prefix) : NULL;
+    return row->wire_name ? (int32_t)s->plans[plan_index].child_count - 1
+                          : -1;
+}
+
+/* Attach a #1272 predicate row (AND across pairs) to an attribute
+ * (is_attr = 1) or child (0) row. Returns the predicate index, or
+ * -1 on a stale spec/row or allocation failure. */
+int32_t leptris_wasm_plan_spec_add_predicate(uint32_t spec_id,
+                                             int plan_index, int is_attr,
+                                             int row_index, const char* name,
+                                             const char* expected) {
+    LwSpec* s = lw_spec_at(spec_id);
+    if (!s || !name || !expected || plan_index < 0 ||
+        plan_index >= s->plan_count || row_index < 0)
+        return -1;
+    LwSpecPlan* p = &s->plans[plan_index];
+    if ((is_attr && row_index >= p->attr_count) ||
+        (!is_attr && row_index >= p->child_count))
+        return -1;
+    LwPlanRow* row =
+        is_attr ? &p->attrs[row_index] : &p->children[row_index];
+    if (row->pred_count == row->pred_cap) {
+        int next = row->pred_cap ? row->pred_cap * 2 : 2;
+        LwPred* grown =
+            (LwPred*)realloc(row->preds, (size_t)next * sizeof(*row->preds));
+        if (!grown) return -1;
+        row->preds = grown;
+        row->pred_cap = next;
+    }
+    LwPred* pred = &row->preds[row->pred_count];
+    pred->wire_name = lw_strdup(name);
+    pred->expected_value = lw_strdup(expected);
+    row->pred_count++;
+    return pred->wire_name && pred->expected_value
+               ? row->pred_count - 1
+               : -1;
+}
+
+void leptris_wasm_plan_spec_free(uint32_t spec_id) {
+    if (spec_id < 1 || spec_id > LW_MAX_PLANS) return;
+    LwSpec* s = lw_specs[spec_id - 1];
+    lw_free_spec(s);
+    lw_specs[spec_id - 1] = NULL;
+}
+
+/* Track a POD array so a mid-build failure frees them all; grows
+ * the tracking list on demand. Returns 0 on allocation failure. */
+static int lw_junk_push(void*** junk, size_t* n, size_t* cap, void* p) {
+    if (*n == *cap) {
+        size_t next = *cap ? *cap * 2 : 16;
+        void** grown = (void**)realloc(*junk, next * sizeof(**junk));
+        if (!grown) return 0;
+        *junk = grown;
+        *cap = next;
+    }
+    (*junk)[(*n)++] = p;
+    return 1;
+}
+
+/* Compile the spec into the plan registry and CONSUME the spec slot
+ * (success and failure alike — the builder protocol is one-shot).
+ * Returns the plan registry id, or 0 on failure (last_error says
+ * why; the engine's status channel folds bad specs into NULL). */
+uint32_t leptris_wasm_plan_build(uint32_t spec_id) {
+    LwSpec* s = lw_spec_at(spec_id);
+    uint32_t result = 0;
+    leptris_element_plan* engine_plans = NULL;
+    void** junk = NULL;
+    size_t junk_n = 0;
+    size_t junk_cap = 0;
+    int ok = s && s->plan_count > 0;
+    if (ok) {
+        engine_plans = (leptris_element_plan*)calloc(
+            (size_t)s->plan_count, sizeof(*engine_plans));
+        ok = engine_plans != NULL;
+    }
+    /* Track every POD array so a mid-build failure frees them all. */
+    for (int i = 0; ok && i < s->plan_count; i++) {
+        LwSpecPlan* sp = &s->plans[i];
+        leptris_element_plan* ep = &engine_plans[i];
+        ep->element_name = sp->element_name;
+        ep->ns_form = (uint8_t)sp->ns_form;
+        ep->ns_uri = sp->ns_uri;
+        ep->ns_prefix = sp->ns_prefix;
+        ep->flags = (uint16_t)sp->flags;
+        if (sp->attr_count) {
+            leptris_attr_plan* attrs = (leptris_attr_plan*)calloc(
+                (size_t)sp->attr_count, sizeof(*attrs));
+            if (!attrs) { ok = 0; break; }
+            if (!lw_junk_push(&junk, &junk_n, &junk_cap, attrs)) {
+                ok = 0;
+                break;
+            }
+            for (int j = 0; ok && j < sp->attr_count; j++) {
+                LwPlanRow* r = &sp->attrs[j];
+                attrs[j].wire_name = r->wire_name;
+                attrs[j].kind = (uint8_t)r->kind;
+                attrs[j].type_tag = (uint8_t)r->type_tag;
+                attrs[j].ns_form = (uint8_t)r->ns_form;
+                attrs[j].ns_uri = r->ns_uri;
+                attrs[j].ns_prefix = r->ns_prefix;
+                if (!r->pred_count) continue;
+                leptris_attr_predicate* ps =
+                    (leptris_attr_predicate*)calloc(
+                        (size_t)r->pred_count, sizeof(*ps));
+                if (!ps) { ok = 0; break; }
+                if (!lw_junk_push(&junk, &junk_n, &junk_cap, ps)) {
+                    ok = 0;
+                    break;
+                }
+                for (int k = 0; k < r->pred_count; k++) {
+                    ps[k].wire_name = r->preds[k].wire_name;
+                    ps[k].expected_value = r->preds[k].expected_value;
+                }
+                attrs[j].predicate_count = (uint16_t)r->pred_count;
+                attrs[j].predicates = ps;
+            }
+            ep->attribute_count = (uint32_t)sp->attr_count;
+            ep->attribute_plans = attrs;
+        }
+        if (sp->child_count) {
+            leptris_child_plan* kids = (leptris_child_plan*)calloc(
+                (size_t)sp->child_count, sizeof(*kids));
+            if (!kids) { ok = 0; break; }
+            if (!lw_junk_push(&junk, &junk_n, &junk_cap, kids)) {
+                ok = 0;
+                break;
+            }
+            for (int j = 0; ok && j < sp->child_count; j++) {
+                LwPlanRow* r = &sp->children[j];
+                kids[j].wire_name = r->wire_name;
+                kids[j].kind = (uint8_t)r->kind;
+                kids[j].type_tag = (uint8_t)r->type_tag;
+                kids[j].child_plan_index = r->child_plan_index;
+                kids[j].ns_form = (uint8_t)r->ns_form;
+                kids[j].pad0 = (uint8_t)r->pad0;
+                kids[j].ns_uri = r->ns_uri;
+                kids[j].ns_prefix = r->ns_prefix;
+                if (!r->pred_count) continue;
+                leptris_attr_predicate* ps =
+                    (leptris_attr_predicate*)calloc(
+                        (size_t)r->pred_count, sizeof(*ps));
+                if (!ps) { ok = 0; break; }
+                if (!lw_junk_push(&junk, &junk_n, &junk_cap, ps)) {
+                    ok = 0;
+                    break;
+                }
+                for (int k = 0; k < r->pred_count; k++) {
+                    ps[k].wire_name = r->preds[k].wire_name;
+                    ps[k].expected_value = r->preds[k].expected_value;
+                }
+                kids[j].predicate_count = (uint16_t)r->pred_count;
+                kids[j].predicates = ps;
+            }
+            ep->child_count = (uint32_t)sp->child_count;
+            ep->child_plans = kids;
+        }
+    }
+    if (ok) {
+        leptris_plan_spec spec;
+        spec.abi_version = leptris_plan_abi_version();
+        spec.plan_count = (uint32_t)s->plan_count;
+        spec.plans = engine_plans;
+        LeptrisStatus st = LEPTRIS_OK;
+        LeptrisPlan plan = leptris_plan_build(&spec, &st);
+        if (plan) {
+            for (int i = 0; i < LW_MAX_PLANS; i++) {
+                if (lw_plans[i]) continue;
+                lw_plans[i] = plan;
+                result = (uint32_t)(i + 1);
+                break;
+            }
+            if (!result) leptris_plan_free(plan); /* registry full */
+        }
+    }
+    for (size_t i = 0; i < junk_n; i++) free(junk[i]);
+    free(junk);
+    free(engine_plans);
+    lw_free_spec(s);
+    if (spec_id >= 1 && spec_id <= LW_MAX_PLANS) lw_specs[spec_id - 1] = NULL;
+    return result;
+}
+
+void leptris_wasm_plan_close(uint32_t id) {
+    if (id < 1 || id > LW_MAX_PLANS) return;
+    if (lw_plans[id - 1]) {
+        leptris_plan_free(lw_plans[id - 1]);
+        lw_plans[id - 1] = NULL;
+    }
+}
+
+/* ---- plan result JSON ----------------------------------------------
+ * The whole-subtree result serializes to JSON in one crossing (the
+ * xpath_full/xsd_error_report pattern) and is freed inside the call
+ * — no engine handles cross the boundary. The wire shape mirrors
+ * the ruby PlanValue#to_ruby tree:
+ *   ELEMENT    -> {"kind":"element","name":W|null,"type_tag":N,
+ *                  "attributes":{wire:value,...},"children":[...]}
+ *   COLLECTION -> {"kind":"collection","name":W,"type_tag":N,
+ *                  "items":[...]}   (the host folds this into a
+ *                  bare array after plan threading)
+ *   SCALAR/RAW -> the typed value: number for tag 1/2 (int/float,
+ *                  numbers beyond JS's exact-integer range fall back
+ *                  to the string), true/false for tag 3, string
+ *                  otherwise — the engine's #1269a in-pass types
+ *                  with ruby's lenient string fallback
+ *   CALLBACK   -> {"value":S,"position":N,"type_tag":N}
+ * Traversal is iterative (an explicit frame stack) so deep
+ * documents cannot exhaust the wasm call stack — the lw_tree
+ * discipline. */
+
+typedef struct {
+    LeptrisPlanResult value; /* borrowed */
+    size_t next;
+} LwPlanFrame;
+
+/* Typed scalar/RAW value emission (ruby typed_string_value). */
+static int lw_plan_emit_typed(LwJson* out, LeptrisPlanResult v) {
+    const char* s = leptris_plan_value_string(v);
+    int tag = (int)leptris_plan_value_type_tag(v);
+    if (tag == 1) {
+        int64_t i;
+        if (leptris_plan_value_int(v, &i) == 0 &&
+            i >= -(int64_t)9007199254740992LL &&
+            i <= (int64_t)9007199254740992LL) {
+            char buf[32];
+            int n = snprintf(buf, sizeof buf, "%lld", (long long)i);
+            return n > 0 && lw_json_bytes(out, buf, (size_t)n);
+        }
+    } else if (tag == 2) {
+        double d;
+        if (leptris_plan_value_float(v, &d) == 0 && d == d)
+            return lw_json_number(out, d);
+    } else if (tag == 3) {
+        int b;
+        if (leptris_plan_value_bool(v, &b) == 0) {
+            /* Two direct literals: sizeof on a char* ternary decays
+             * to pointer size, not the string length. */
+            if (b) return LW_JSON(out, "true");
+            return LW_JSON(out, "false");
+        }
+        /* ruby's lenient bool fallback */
+        if (s && (!strcmp(s, "true") || !strcmp(s, "1")))
+            return LW_JSON(out, "true");
+        if (s && (!strcmp(s, "false") || !strcmp(s, "0")))
+            return LW_JSON(out, "false");
+    }
+    return lw_json_string(out, s ? s : "");
+}
+
+/* CALLBACK row: raw value + byte position + tag echo. */
+static int lw_plan_emit_callback(LwJson* out, LeptrisPlanResult v) {
+    return LW_JSON(out, "{\"value\":") &&
+           lw_json_string(out, leptris_plan_value_string(v)) &&
+           LW_JSON(out, ",\"position\":") &&
+           lw_json_number(out,
+               (double)leptris_plan_value_position(v)) &&
+           LW_JSON(out, ",\"type_tag\":") &&
+           lw_json_number(out,
+               (double)leptris_plan_value_type_tag(v)) &&
+           LW_JSON(out, "}");
+}
+
+/* All bound attributes in one crossing (#1670), plan-row order —
+ * the same set and order ruby's collected_attributes walks. */
+static int lw_plan_emit_attributes(LwJson* out, LeptrisPlanResult v) {
+    size_t n = leptris_plan_value_attribute_count(v);
+    if (!n) return LW_JSON(out, "{}");
+    size_t cap = leptris_plan_value_attributes_snapshot(
+        v, NULL, 0, NULL, NULL, 0, NULL);
+    if (!cap) return LW_JSON(out, "{}");
+    char* names = (char*)malloc(cap);
+    char* values = (char*)malloc(cap);
+    size_t* name_offsets =
+        (size_t*)malloc((n + 1) * sizeof(*name_offsets));
+    size_t* value_offsets =
+        (size_t*)malloc((n + 1) * sizeof(*value_offsets));
+    int ok = names && values && name_offsets && value_offsets;
+    while (ok) {
+        size_t rc = leptris_plan_value_attributes_snapshot(
+            v, names, cap, name_offsets, values, cap, value_offsets);
+        if (rc == 0) break;
+        if (rc == (size_t)-1) {
+            cap *= 2;
+            char* names2 = (char*)realloc(names, cap);
+            char* values2 = (char*)realloc(values, cap);
+            if (!names2 || !values2) { ok = 0; break; }
+            names = names2;
+            values = values2;
+            continue;
+        }
+        ok = 0;
+        break;
+    }
+    if (ok) ok = LW_JSON(out, "{");
+    for (size_t i = 0; ok && i < n; i++) {
+        ok = (i ? LW_JSON(out, ",") : 1) &&
+             lw_json_string(out, names + name_offsets[i]) &&
+             LW_JSON(out, ":") &&
+             lw_json_string(out, values + value_offsets[i]);
+    }
+    if (ok) ok = LW_JSON(out, "}");
+    free(names);
+    free(values);
+    free(name_offsets);
+    free(value_offsets);
+    return ok;
+}
+
+/* Emit one value's opening. Returns 1 = leaf fully emitted,
+ * 2 = container (children/items array left open), 0 = failure. */
+static int lw_plan_emit_open(LwJson* out, LeptrisPlanResult v) {
+    switch (leptris_plan_value_kind(v)) {
+    case LEPTRIS_PLAN_VALUE_ELEMENT:
+        return LW_JSON(out, "{\"kind\":\"element\",\"name\":") &&
+               lw_json_nullable_string(out, leptris_plan_value_name(v)) &&
+               LW_JSON(out, ",\"type_tag\":") &&
+               lw_json_number(out,
+                   (double)leptris_plan_value_type_tag(v)) &&
+               LW_JSON(out, ",\"attributes\":") &&
+               lw_plan_emit_attributes(out, v) &&
+               LW_JSON(out, ",\"children\":[")
+                   ? 2
+                   : 0;
+    case LEPTRIS_PLAN_VALUE_COLLECTION:
+        return LW_JSON(out, "{\"kind\":\"collection\",\"name\":") &&
+               lw_json_nullable_string(out, leptris_plan_value_name(v)) &&
+               LW_JSON(out, ",\"type_tag\":") &&
+               lw_json_number(out,
+                   (double)leptris_plan_value_type_tag(v)) &&
+               LW_JSON(out, ",\"items\":[")
+                   ? 2
+                   : 0;
+    case LEPTRIS_PLAN_VALUE_CALLBACK:
+        return lw_plan_emit_callback(out, v) ? 1 : 0;
+    default:
+        return lw_plan_emit_typed(out, v) ? 1 : 0;
+    }
+}
+
+static char* lw_plan_result_json(LeptrisPlanResult root) {
+    LwJson out = {NULL, 0, 0};
+    LwPlanFrame* stack = NULL;
+    size_t depth = 0;
+    size_t capacity = 0;
+    LeptrisPlanResult current = root;
+    int ok = root != NULL;
+    while (ok) {
+        int state = lw_plan_emit_open(&out, current);
+        if (state == 0) { ok = 0; break; }
+        if (state == 2) {
+            if (depth == capacity) {
+                size_t next = capacity ? capacity * 2 : 16;
+                if (next > SIZE_MAX / sizeof(*stack)) { ok = 0; break; }
+                LwPlanFrame* frames = (LwPlanFrame*)realloc(
+                    stack, next * sizeof(*stack));
+                if (!frames) { ok = 0; break; }
+                stack = frames;
+                capacity = next;
+            }
+            stack[depth].value = current;
+            stack[depth].next = 0;
+            depth++;
+        }
+        /* Close every container whose children are exhausted; empty
+         * containers close immediately. */
+        while (depth) {
+            LwPlanFrame* f = &stack[depth - 1];
+            if (f->next < leptris_plan_value_count(f->value)) break;
+            if (!LW_JSON(&out, "]}")) { ok = 0; break; }
+            depth--;
+        }
+        if (!ok || !depth) break;
+        LwPlanFrame* f = &stack[depth - 1];
+        if (f->next && !LW_JSON(&out, ",")) { ok = 0; break; }
+        LeptrisPlanResult child = leptris_plan_value_at(f->value, f->next);
+        f->next++;
+        if (!child) { ok = 0; break; }
+        current = child;
+    }
+    free(stack);
+    if (!ok) {
+        free(out.data);
+        return NULL;
+    }
+    return out.data;
+}
+
+/* Walk a registered document (ctx = element address as in the write
+ * face, 0 = the document root) against a registered plan. NULL on
+ * a stale id, walk failure, or allocation failure. */
+char* leptris_wasm_plan_walk(int doc_id, uint32_t ctx, uint32_t plan_id) {
+    LeptrisDocument doc = lw_doc_at(doc_id);
+    LeptrisPlan plan = lw_plan_at(plan_id);
+    if (!doc || !plan) return NULL;
+    LeptrisElement root = ctx ? (LeptrisElement)(uintptr_t)ctx
+                              : leptris_document_root(doc);
+    if (!root) return NULL;
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisPlanResult r = leptris_plan_walk(doc, root, plan, &st);
+    if (!r) return NULL;
+    char* json = lw_plan_result_json(r);
+    leptris_plan_result_free(r);
+    return json;
+}
+
+/* Fused parse + walk + free (#1269b): source bytes -> the same
+ * result JSON as plan_walk, no document registry slot needed. */
+char* leptris_wasm_plan_materialize(const char* source, size_t len,
+                                    uint32_t plan_id) {
+    LeptrisPlan plan = lw_plan_at(plan_id);
+    if (!plan || !source || !len) return NULL;
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisPlanResult r = leptris_plan_materialize(source, len, plan, &st);
+    if (!r) return NULL;
+    char* json = lw_plan_result_json(r);
+    leptris_plan_result_free(r);
+    return json;
 }
