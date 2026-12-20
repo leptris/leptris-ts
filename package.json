@@ -1,6 +1,6 @@
 {
   "name": "leptris",
-  "version": "0.1.113",
+  "version": "0.1.114",
   "description": "XML for JavaScript at libleptris speed (WebAssembly, no fallback)",
   "type": "module",
   "main": "src/index.js",
