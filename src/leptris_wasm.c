@@ -451,6 +451,83 @@ static LeptrisDocument lw_doc_at(int id) {
     return lw_docs[id - 1];
 }
 
+/* ---- engine faces (leptris-ts#135) ---------------------------------
+ * Low-level engine faces downstream bindings consume directly:
+ * HTML parse (WHATWG + html4 lanes), serialize-with-options
+ * (indent + xml_declaration + expand_empty), the content digest as a
+ * hex string, and the root's live node handle. */
+
+/* Parse HTML: mode 0 = WHATWG (leptris_parse_html_string), mode 1 =
+ * html4/libxml2 compatibility lane (leptris_parse_html4_string).
+ * Registers the document in the registry and returns its id; 0 =
+ * failure (last_error explains). */
+int leptris_wasm_parse_html(const char* html, size_t len, int mode) {
+    int id = lw_slot();
+    if (!id || !html) return 0;
+    LeptrisStatus st = LEPTRIS_OK;
+    LeptrisDocument d = mode == 1
+        ? leptris_parse_html4_string(html, len, &st)
+        : leptris_parse_html_string(html, len, &st);
+    if (!d) return 0;
+    lw_docs[id - 1] = d;
+    return id;
+}
+
+/* Serialize with emitter options: indent (0 = compact, >0 spaces per
+ * level), xml_declaration (1 = emit <?xml ...?>), expand_empty
+ * (1 = <a></a> instead of <a/>). NULL = invalid id or failure. */
+char* leptris_wasm_xml_with_options(int id, int indent, int xml_declaration,
+                                    int expand_empty) {
+    LeptrisDocument doc = lw_doc_at(id);
+    if (!doc) return NULL;
+    LeptrisSerializeOptions opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.indent = indent;
+    opts.xml_declaration = xml_declaration;
+    opts.encoding = "UTF-8";
+    LeptrisSerializeExtOptions ext;
+    memset(&ext, 0, sizeof(ext));
+    ext.expand_empty = expand_empty;
+    char* out = leptris_document_serialize_ext_sized(doc, &opts, &ext,
+                                                     sizeof(ext));
+    if (!out) return NULL;
+    char* copy = lw_strdup(out);
+    leptris_free_string(out);
+    return copy;
+}
+
+/* The engine's 64-bit content-defined Merkle digest as a 16-char
+ * lowercase hex string (flags: 1 = drop whitespace-only text,
+ * 2 = attribute order is identity). NULL = invalid id/handle. */
+static char* lw_digest_hex(uint64_t d) {
+    char buf[17];
+    snprintf(buf, sizeof buf, "%016llx", (unsigned long long)d);
+    return lw_strdup(buf);
+}
+
+char* leptris_wasm_digest(int id, int flags) {
+    LeptrisDocument doc = lw_doc_at(id);
+    if (!doc) return NULL;
+    LeptrisNodeRef root = leptris_element_as_node(leptris_document_root(doc));
+    if (!root) return NULL;
+    return lw_digest_hex(leptris_node_digest(root, (LeptrisDigestFlags)flags));
+}
+
+char* leptris_wasm_node_digest(uint32_t node, int flags) {
+    if (!node) return NULL;
+    return lw_digest_hex(
+        leptris_node_digest((LeptrisNodeRef)(uintptr_t)node,
+                            (LeptrisDigestFlags)flags));
+}
+
+/* The root element's live node handle (an engine address; 0 when the
+ * document has no root). */
+uintptr_t leptris_wasm_root_handle(int id) {
+    LeptrisDocument doc = lw_doc_at(id);
+    if (!doc) return 0;
+    return (uintptr_t)leptris_document_root(doc);
+}
+
 /* Compile XSD schema text. The engine hands back an error-carrying
  * handle for a malformed schema (xsd_error says why); it is still
  * registered so the host can read the detail and free it. */

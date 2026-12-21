@@ -30,6 +30,36 @@ export function xml(id: number): Promise<string>;
 /** Serialize synchronously after awaiting init(). */
 export function xmlSync(id: number): string;
 
+/** Serialize with emitter options (leptris-ts#135). */
+export interface SerializeOptions {
+  /** 0 = compact; N > 0 = pretty-print with N spaces per level. */
+  indent?: number;
+  /** Include the <?xml ...?> declaration. */
+  xmlDeclaration?: boolean;
+  /** Emit <a></a> instead of <a/>. */
+  expandEmpty?: boolean;
+}
+export function serializeWithOptionsSync(
+  id: number,
+  options?: SerializeOptions,
+): string;
+export function serializeWithOptions(
+  id: number,
+  options?: SerializeOptions,
+): Promise<string>;
+
+/** HTML parse lanes: WHATWG (default) or the libxml2/Nokogiri
+ * compatibility lane ("html4"). Malformed input degrades to text. */
+export type HtmlParseMode = "whatwg" | "html4";
+export interface HtmlParseOptions {
+  mode?: HtmlParseMode;
+}
+export function parseHtml(
+  html: string,
+  options?: HtmlParseOptions,
+): Promise<number>;
+export function parseHtmlSync(html: string, options?: HtmlParseOptions): number;
+
 /** Evaluate an XPath; nodesets yield the first node's string
  * value, atomics yield their string form. */
 export function xpath(id: number, expr: string): Promise<string | null>;
@@ -210,6 +240,35 @@ export function canonicalize(
   id: number,
   options?: C14nOptions,
 ): Promise<string>;
+
+/* ---- engine faces (leptris-ts#135) ---------------------------------
+ * Digest, canonical digest, string-in canonicalization, and raw wasm
+ * exports access. */
+
+export interface DigestOptions {
+  /** Skip whitespace-only text nodes. */
+  dropWhitespace?: boolean;
+  /** Hash attributes in document order instead of sorted. */
+  attrOrder?: boolean;
+}
+/** 16-char lowercase hex of the engine's 64-bit content digest. */
+export function digestSync(id: number, options?: DigestOptions): string;
+export function digest(id: number, options?: DigestOptions): Promise<string>;
+export function nodeDigestSync(handle: number, options?: DigestOptions): string;
+export function nodeDigest(handle: number, options?: DigestOptions): Promise<string>;
+/** Lowercase SHA-256 hex digest of the canonical form. */
+export function canonicalDigestSync(id: number, options?: C14nOptions): string;
+export function canonicalDigest(id: number, options?: C14nOptions): Promise<string>;
+export function canonicalizeXmlSync(xml: string, options?: C14nOptions): string;
+export function canonicalizeXml(xml: string, options?: C14nOptions): Promise<string>;
+export function canonicalDigestXmlSync(xml: string, options?: C14nOptions): string;
+export function canonicalDigestXml(xml: string, options?: C14nOptions): Promise<string>;
+/** The Emscripten module: raw wasm exports (HEAPU8/HEAPU32, _malloc/_free,
+ * _leptris_wasm_*) for downstream live-node-handle access. */
+export function wasmModule(): Record<string, unknown>;
+/** Live node handle (engine address) of the document root, or 0. */
+export function rootHandleSync(id: number): number;
+export function rootHandle(id: number): Promise<number>;
 
 /* ---- tree diff ------------------------------------------------------
  * Digest-pruned ordered edit script. Diffs live in their own
