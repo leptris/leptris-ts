@@ -4,7 +4,7 @@
 // evaluation. Documents live in the wasm registry addressed by an
 // integer id; load/close bracket their lifetime.
 
-export const VERSION = "1.9.463";
+export const VERSION = "1.10.8";
 
 export class XmlError extends Error {
   constructor(message, line, column) {
@@ -114,6 +114,34 @@ export function loadSync(xml) {
   }
 }
 
+/** Parse HTML through the WHATWG engine (default) or the
+ * libxml2/Nokogiri compatibility lane (`options.mode === "html4"`).
+ * Malformed input degrades to text instead of throwing. Returns the
+ * document id. */
+export async function parseHtml(html, options) {
+  await init();
+  return parseHtmlSync(html, options);
+}
+
+/** Parse HTML synchronously after awaiting init(). Options:
+ * `mode: "whatwg" | "html4"` (default "whatwg"). */
+export function parseHtmlSync(html, options = {}) {
+  requireInitialized();
+  const mode = options.mode ?? "whatwg";
+  if (mode !== "whatwg" && mode !== "html4") {
+    throw new XmlError('HTML mode must be "whatwg" or "html4"', 0, 0);
+  }
+  const { buf, len } = encBytes(html);
+  try {
+    const id = theMod._leptris_wasm_parse_html(buf, len, mode === "html4" ? 1 : 0);
+    if (id) return id;
+  } finally {
+    theMod._free(buf);
+  }
+  const msg = readStr(theMod._leptris_wasm_last_error(), false) || "HTML parse failed";
+  throw new XmlError(msg, 0, 0);
+}
+
 /** Serialize a document to XML (the engine's canonical emit). */
 export async function xml(id) {
   await init();
@@ -128,6 +156,26 @@ export function xmlSync(id) {
   const ptr = theMod._leptris_wasm_xml(id);
   if (!ptr) throw new XmlError("serialization failed", 0, 0);
   return readStr(ptr, true);
+}
+
+/** Serialize with emitter options (leptris-ts#135): `indent` (0 =
+ * compact, N = pretty-print with N spaces per level), `xmlDeclaration`
+ * (include the <?xml ...?> declaration) and `expandEmpty`
+ * (<a></a> instead of <a/>). */
+export function serializeWithOptionsSync(id, options = {}) {
+  requireInitialized();
+  const ptr = theMod._leptris_wasm_xml_with_options(
+    id,
+    Number(options.indent ?? 0) | 0,
+    options.xmlDeclaration ? 1 : 0,
+    options.expandEmpty ? 1 : 0);
+  if (!ptr) throw new XmlError(lastErrorMessage("serialization failed"), 0, 0);
+  return readStr(ptr, true);
+}
+
+export async function serializeWithOptions(id, options) {
+  await init();
+  return serializeWithOptionsSync(id, options);
 }
 
 /** Evaluate an XPath; nodesets yield the first node's string
@@ -582,6 +630,172 @@ export function canonicalizeSync(id, options = {}) {
 export async function canonicalize(id, options) {
   await init();
   return canonicalizeSync(id, options);
+}
+
+/* ---- engine faces (leptris-ts#135) ----------------------------------
+ * Low-level faces downstream bindings consume directly: the engine's
+ * content digest, the canonical digest (SHA-256 of the canonical
+ * form), string-in canonicalization helpers, the root's live node
+ * handle, and raw wasm exports access. */
+
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1,
+  0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
+  0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
+  0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147,
+  0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+  0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+  0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
+  0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+  0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+function rotr(x, n) {
+  return (x >>> n) | (x << (32 - n));
+}
+
+/** Lowercase SHA-256 hex digest (FIPS 180-4) of bytes. */
+function sha256Hex(bytes) {
+  const len = bytes.length;
+  const total = ((len + 9 + 63) >> 6) << 6;
+  const m = new Uint8Array(total);
+  m.set(bytes);
+  m[len] = 0x80;
+  const dv = new DataView(m.buffer);
+  dv.setUint32(total - 8, Math.floor(len / 0x20000000), false);
+  dv.setUint32(total - 4, (len << 3) >>> 0, false);
+  let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
+  let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
+  const w = new Uint32Array(64);
+  for (let off = 0; off < total; off += 64) {
+    for (let i = 0; i < 16; i++) w[i] = dv.getUint32(off + i * 4, false);
+    for (let i = 16; i < 64; i++) {
+      const s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3);
+      const s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+    let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+    for (let i = 0; i < 64; i++) {
+      const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      const ch = (e & f) ^ (~e & g);
+      const t1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+      const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) >>> 0;
+      h = g; g = f; f = e; e = (d + t1) >>> 0;
+      d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+    }
+    h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0; h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0;
+    h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
+  }
+  const out = new Uint8Array(32);
+  const odv = new DataView(out.buffer);
+  odv.setUint32(0, h0); odv.setUint32(4, h1); odv.setUint32(8, h2);
+  odv.setUint32(12, h3); odv.setUint32(16, h4); odv.setUint32(20, h5);
+  odv.setUint32(24, h6); odv.setUint32(28, h7);
+  let hex = "";
+  for (const b of out) hex += b.toString(16).padStart(2, "0");
+  return hex;
+}
+
+/** Content-defined 64-bit Merkle digest of the document root, as a
+ * 16-char lowercase hex string. Options: `dropWhitespace` (skip
+ * whitespace-only text nodes), `attrOrder` (hash attributes in document
+ * order instead of sorted). */
+export function digestSync(id, options = {}) {
+  requireInitialized();
+  const flags = (options.dropWhitespace ? 1 : 0) | (options.attrOrder ? 2 : 0);
+  const ptr = theMod._leptris_wasm_digest(id, flags);
+  if (!ptr) throw new XmlError("digest failed (invalid document id)", 0, 0);
+  return readStr(ptr, true);
+}
+
+export async function digest(id, options) {
+  await init();
+  return digestSync(id, options);
+}
+
+/** Content digest of a live node handle (createElementSync etc.). */
+export function nodeDigestSync(handle, options = {}) {
+  requireInitialized();
+  const flags = (options.dropWhitespace ? 1 : 0) | (options.attrOrder ? 2 : 0);
+  const ptr = theMod._leptris_wasm_node_digest(handle, flags);
+  if (!ptr) throw new XmlError("digest failed (invalid node handle)", 0, 0);
+  return readStr(ptr, true);
+}
+
+export async function nodeDigest(handle, options) {
+  await init();
+  return nodeDigestSync(handle, options);
+}
+
+/** Lowercase SHA-256 hex digest of the document's canonical form (the
+ * canonical-digest shape). Same options as canonicalizeSync. */
+export function canonicalDigestSync(id, options = {}) {
+  const canonical = canonicalizeSync(id, options);
+  return sha256Hex(new TextEncoder().encode(canonical));
+}
+
+export async function canonicalDigest(id, options) {
+  await init();
+  return canonicalDigestSync(id, options);
+}
+
+/** Canonicalize an XML string (parse + canonicalize + release). Same
+ * options as canonicalizeSync. */
+export function canonicalizeXmlSync(xml, options = {}) {
+  requireInitialized();
+  const id = loadSync(xml);
+  try {
+    return canonicalizeSync(id, options);
+  } finally {
+    closeSync(id);
+  }
+}
+
+export async function canonicalizeXml(xml, options) {
+  await init();
+  return canonicalizeXmlSync(xml, options);
+}
+
+/** Lowercase SHA-256 hex digest of the canonical form of an XML string. */
+export function canonicalDigestXmlSync(xml, options = {}) {
+  requireInitialized();
+  const id = loadSync(xml);
+  try {
+    return canonicalDigestSync(id, options);
+  } finally {
+    closeSync(id);
+  }
+}
+
+export async function canonicalDigestXml(xml, options) {
+  await init();
+  return canonicalDigestXmlSync(xml, options);
+}
+
+/** The initialized Emscripten module — the raw wasm exports (HEAPU8 /
+ * HEAPU32, _malloc/_free, the _leptris_wasm_* bridge functions) for
+ * downstream bindings that need live node handles or direct engine
+ * access. Requires `await init()` first. */
+export function wasmModule() {
+  requireInitialized();
+  return theMod;
+}
+
+/** The live node handle (opaque engine address) of the document root
+ * element, or 0 when the document has no root. */
+export function rootHandleSync(id) {
+  requireDoc(id);
+  return theMod._leptris_wasm_root_handle(id) >>> 0;
+}
+
+export async function rootHandle(id) {
+  await init();
+  return rootHandleSync(id);
 }
 
 /* ---- tree diff face (leptris-ts#105) -------------------------------

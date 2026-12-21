@@ -26,10 +26,13 @@ await close(doc);
 - `version()` — the engine's version string.
 
 The same model as [teptris-ts](https://github.com/leptris/teptris-ts)
-and [yeptris-wasm](https://github.com/leptris/yeptris-wasm): a
+and [yeptris-ts](https://github.com/leptris/yeptris-ts): a
 contained C bridge (`src/leptris_wasm.c`) over the engine, compiled by
 `build.sh` (emcc) from a sibling engine checkout, surfaced as an ES
-module with TypeScript typings (`src/index.d.ts`).
+module with TypeScript typings (`src/index.d.ts`). The canonical
+binding names are `leptris-ts`, `yeptris-ts` and `teptris-ts` (npm
+packages `leptris`, `yeptris`, `teptris`); the `*-wasm` spellings are
+historical.
 
 ## Build and test
 
@@ -178,3 +181,49 @@ attributes, children}`, collections as arrays, callbacks as
 `{value, position, type_tag}`, scalars typed by the row. The plan
 registries hold 16 live plans and 16 live diffs; documents stay
 capped at 64.
+
+## Engine faces: HTML parse, serialize options, digest
+
+The low-level engine faces downstream bindings consume directly
+(leptris-ts#135). Every face has a `Sync` twin (after `await init()`).
+
+```js
+import { init, loadSync, closeSync, parseHtml, parseHtmlSync,
+         serializeWithOptions, serializeWithOptionsSync,
+         canonicalizeXmlSync, canonicalDigestSync, canonicalDigestXmlSync,
+         digestSync, nodeDigestSync, rootHandleSync, wasmModule } from "leptris";
+
+await init();
+
+// HTML parse — the WHATWG engine by default; mode "html4" is the
+// libxml2/Nokogiri compatibility lane. Malformed input degrades to text.
+const html = parseHtmlSync("<ul><li>one<li>two</ul>");
+console.log(serializeWithOptionsSync(html, { indent: 2 }));
+
+// serialize with options: indent, xmlDeclaration, expandEmpty (<a></a>)
+const doc = loadSync("<r><a/><b>x</b></r>");
+console.log(serializeWithOptionsSync(doc, { indent: 2, expandEmpty: true }));
+
+// content digest — the engine's 64-bit Merkle digest as hex; options
+// dropWhitespace and attrOrder (document order is identity)
+console.log(digestSync(doc));                       // 16 hex chars
+console.log(nodeDigestSync(rootHandleSync(doc)));   // same value via the live root handle
+
+// canonical digest — lowercase SHA-256 of the canonical form
+console.log(canonicalDigestSync(doc));              // === sha256(canonicalizeSync(doc))
+console.log(canonicalDigestXmlSync("<r b='2' a='1'/>")); // string-in shape
+
+// raw wasm exports + live node handles
+const mod = wasmModule();                           // HEAPU8, _malloc, _leptris_wasm_*
+console.log(typeof mod._leptris_wasm_parse_html);   // "function"
+
+closeSync(doc);
+```
+
+`parseHtml(html, { mode: "html4" })` selects the html4 compat lane;
+`canonicalizeXml(xml, options)` / `canonicalDigestXml(xml, options)` are
+string-in helpers over the same C14N options as `canonicalize`.
+`wasmModule()` returns the initialized Emscripten module; live node
+handles (opaque engine addresses returned by `createElementSync`,
+`createTextSync`, `rootHandleSync`) feed `setAttributeSync`,
+`appendChildSync` and `nodeDigestSync`.
