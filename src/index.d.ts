@@ -19,6 +19,14 @@ export class XsdError extends XmlError {
 export class SchematronError extends XmlError {
   name: "SchematronError";
 }
+/** Stylesheet compilation/transformation failure (XSLT face). */
+export class XsltError extends XmlError {
+  name: "XsltError";
+}
+/** Query compilation/evaluation failure (XQuery face). */
+export class XqueryError extends XmlError {
+  name: "XqueryError";
+}
 
 /** Parse XML. Malformed input throws XmlError with line/column.
  * Returns the document id. */
@@ -393,3 +401,112 @@ export function planMaterialize(planId: number, source: string): Promise<PlanEle
 /** Free a compiled plan; the id is stale afterwards. */
 export function planCloseSync(planId: number): void;
 export function planClose(planId: number): Promise<void>;
+
+/* ---- XSLT face: 1.0 and 3.0 through one compile/apply pair -----
+ * Compiled stylesheets live in their own registry (16 live
+ * stylesheets); the source document is a document id from load().
+ * The engine reads the XSLT version off the stylesheet root's
+ * @version, so 3.0 constructs (xsl:iterate, xsl:map, accumulators)
+ * ride the same faces. All Sync functions require one successful
+ * await init() first. */
+
+/** Compile a stylesheet (XSLT 1.0 or 3.0). Throws XsltError with the
+ * engine's detail on a malformed stylesheet. Returns the id. */
+export function xsltCompileSync(stylesheet: string): number;
+export function xsltCompile(stylesheet: string): Promise<number>;
+/** Free a compiled stylesheet; the id is stale afterwards. */
+export function xsltCloseSync(xsltId: number): void;
+export function xsltClose(xsltId: number): Promise<void>;
+/** Transform a loaded document; returns the serialized result
+ * (top-level text nodes and result fragments preserved). Throws
+ * XsltError on a stale id or a transform failure. */
+export function xsltApplySync(xsltId: number, docId: number): string;
+export function xsltApply(xsltId: number, docId: number): Promise<string>;
+
+/* ---- XQuery face: compiled queries, XPath result shapes --------
+ * Compiled XQuery 1.0 queries live in their own registry (16 live
+ * queries). The engine reuses the XPath result type, so results take
+ * the xpathFull shape (or its string value). */
+
+/** A query result — the same shape xpathFull answers. */
+export interface XQueryResult {
+  /** Engine result type: 0 nodeset, 1 boolean, 2 number, 3 string,
+   *  4 function item. */
+  kind: number;
+  string: string;
+  boolean: boolean;
+  number: number;
+  nodes: { name: string | null; value: string | null; kind: number }[];
+}
+
+/** Compile a query (prolog + body). Throws XqueryError with the
+ * engine's detail on a syntax error. Returns the query id. */
+export function xqueryCompileSync(query: string): number;
+export function xqueryCompile(query: string): Promise<number>;
+/** Free a compiled query; the id is stale afterwards. */
+export function xqueryCloseSync(queryId: number): void;
+export function xqueryClose(queryId: number): Promise<void>;
+/** Evaluate a compiled query against a loaded document (the document
+ * root is the context item). Throws XqueryError on a stale id or an
+ * evaluation failure. */
+export function xqueryEvalSync(queryId: number, docId: number): XQueryResult;
+export function xqueryEval(queryId: number, docId: number): Promise<XQueryResult>;
+/** The string-value form: nodesets yield the first item's string
+ * value, atomics their string form; null when there is none. */
+export function xqueryStringSync(queryId: number, docId: number): string | null;
+export function xqueryString(queryId: number, docId: number): Promise<string | null>;
+/** Fused compile + evaluate + free: `expr` against a loaded document.
+ * Reuse a compiled id (xqueryCompile) for hot loops. */
+export function xquerySync(docId: number, expr: string): XQueryResult;
+export function xquery(docId: number, expr: string): Promise<XQueryResult>;
+
+/* ---- streaming face: the pull cursor ---------------------------
+ * Pull parsers live in their own registry (16 live pullers). Events
+ * follow the ruby Pull::Event vocabulary; absent fields are omitted
+ * rather than null, and `attrs` rides only a start_element that
+ * carries attributes. */
+
+export type PullEventType =
+  | "start_element"
+  | "end_element"
+  | "text"
+  | "comment"
+  | "cdata"
+  | "pi"
+  | "end_document"
+  | "error"
+  | "start_prefix"
+  | "end_prefix";
+
+export interface PullEvent {
+  type: PullEventType;
+  /** Element name, PI target, or namespace prefix. */
+  name?: string;
+  /** Text, comment, CDATA, PI data, namespace URI, or parse message. */
+  text?: string;
+  /** start_element only, when the element has attributes. */
+  attrs?: Record<string, string>;
+}
+
+/** Open a pull cursor over a document. Throws XmlError on empty
+ * input or a full registry. Returns the pull id. */
+export function pullOpenSync(xml: string): number;
+export function pullOpen(xml: string): Promise<number>;
+/** The next event, or null once the stream is exhausted. The engine's
+ * last events are end_document, or {type: "error", text} on a
+ * malformed document. Throws XmlError on a stale pull id. */
+export function pullNextSync(pullId: number): PullEvent | null;
+export function pullNext(pullId: number): Promise<PullEvent | null>;
+/** Up to maxCount events in one crossing (0 or omitted = the rest of
+ * the stream), in stream order. Throws XmlError on a stale pull id. */
+export function pullDrainSync(pullId: number, maxCount?: number): PullEvent[];
+export function pullDrain(pullId: number, maxCount?: number): Promise<PullEvent[]>;
+/** Release a pull cursor; the id is stale afterwards. */
+export function pullCloseSync(pullId: number): void;
+export function pullClose(pullId: number): Promise<void>;
+/** Every event of `xml` in one call (open + drain + close) — the
+ * streaming counterpart of tree(). Throws XmlError when the stream
+ * ends in a parse error. */
+export function streamEventsSync(xml: string): PullEvent[];
+export function streamEvents(xml: string): Promise<PullEvent[]>;
+

@@ -13,6 +13,8 @@
 #include "leptris.h"
 #include "leptris/error.h"
 #include "leptris/descriptor.h"
+#include "leptris/xquery/xquery.h"
+#include "leptris/sax/sax.h"
 
 #define LW_MAX_DOCS 64
 
@@ -58,13 +60,16 @@ static int lw_json_bytes(LwJson* out, const char* bytes, size_t length) {
 
 #define LW_JSON(out, literal) lw_json_bytes((out), (literal), sizeof(literal) - 1)
 
-/* Escape every JSON control character, preserving the engine's UTF-8 bytes. */
-static int lw_json_string_body(LwJson* out, const char* value) {
+/* Escape every JSON control character, preserving the engine's UTF-8 bytes.
+ * Exactly `length` bytes are written, so callers holding a (ptr, len)
+ * span — the pull cursor's text events — never re-scan for a NUL. */
+static int lw_json_string_body_n(LwJson* out, const char* value,
+                                 size_t length) {
     static const char hex[] = "0123456789abcdef";
-    if (!value) return 0;
+    if (!value && length) return 0;
     const unsigned char* cursor = (const unsigned char*)value;
-    while (*cursor) {
-        unsigned char c = *cursor++;
+    for (size_t i = 0; i < length; i++) {
+        unsigned char c = cursor[i];
         if (c == '"' || c == '\\') {
             char escaped[2] = {'\\', (char)c};
             if (!lw_json_bytes(out, escaped, sizeof(escaped))) return 0;
@@ -76,6 +81,12 @@ static int lw_json_string_body(LwJson* out, const char* value) {
         }
     }
     return 1;
+}
+
+/* NUL-terminated spelling of the escape above. */
+static int lw_json_string_body(LwJson* out, const char* value) {
+    if (!value) return 0;
+    return lw_json_string_body_n(out, value, strlen(value));
 }
 
 static int lw_json_string(LwJson* out, const char* value) {
@@ -309,13 +320,8 @@ char* leptris_wasm_xpath(int id, const char* expr) {
  * kind is the engine's LeptrisXPathResultType (0 nodeset, 1 boolean,
  * 2 number, 3 string, 4 function item); nodes rows carry name/value
  * string pairs in document order for nodeset results. NULL on
- * evaluation failure or allocation failure. */
-char* leptris_wasm_xpath_full(int id, const char* expr) {
-    if (id < 1 || id > LW_MAX_DOCS || !lw_docs[id - 1] || !expr)
-        return NULL;
-    LeptrisXPathResult r =
-        leptris_xpath_eval(lw_docs[id - 1], NULL, expr);
-    if (!r) return NULL;
+ * allocation failure. The result handle stays the caller's. */
+static char* lw_xpath_result_json(LeptrisXPathResult r) {
     LwJson out = {NULL, 0, 0};
     char* sv = leptris_xpath_result_string(r);
     int ok = LW_JSON(&out, "{\"kind\":") &&
@@ -343,12 +349,24 @@ char* leptris_wasm_xpath_full(int id, const char* expr) {
                  (double)leptris_xpath_result_node_kind(r, i)) &&
              LW_JSON(&out, "}");
     }
-    leptris_xpath_result_free(r);
     if (!ok || !LW_JSON(&out, "]}")) {
         free(out.data);
         return NULL;
     }
     return out.data;
+}
+
+/* The shape above for an ad-hoc XPath expression. NULL on evaluation
+ * failure (leptris_wasm_last_error says why) or allocation failure. */
+char* leptris_wasm_xpath_full(int id, const char* expr) {
+    if (id < 1 || id > LW_MAX_DOCS || !lw_docs[id - 1] || !expr)
+        return NULL;
+    LeptrisXPathResult r =
+        leptris_xpath_eval(lw_docs[id - 1], NULL, expr);
+    if (!r) return NULL;
+    char* json = lw_xpath_result_json(r);
+    leptris_xpath_result_free(r);
+    return json;
 }
 
 void leptris_wasm_close(int id) {
@@ -1415,3 +1433,278 @@ char* leptris_wasm_plan_materialize(const char* source, size_t len,
     leptris_plan_result_free(r);
     return json;
 }
+
+/* ---- XSLT face (leptris-ts#147) -------------------------------------
+ * Compiled stylesheets live in their own registry addressed by 1-based
+ * ids (16 live stylesheets), mirroring the schema registries; the
+ * source documents are documents already registered by
+ * leptris_wasm_load. The engine reads the XSLT version off the
+ * stylesheet root's @version, so ONE compile/apply pair serves the
+ * 1.0 and the 3.0 engine — xsl:iterate, xsl:map, accumulators and
+ * the other 3.0 constructs ride leptris_xslt_parse just like 1.0
+ * templates. */
+
+#define LW_MAX_XSLT 16
+
+static LeptrisXslt lw_xslt[LW_MAX_XSLT];
+
+static LeptrisXslt lw_xslt_at(int id) {
+    if (id < 1 || id > LW_MAX_XSLT) return NULL;
+    return lw_xslt[id - 1];
+}
+
+/* Compile stylesheet text. 0 = malformed stylesheet (the engine's
+ * diagnostic rides leptris_wasm_last_error) or a full registry. */
+int leptris_wasm_xslt_compile(const char* text, size_t len) {
+    if (!text || !len) return 0;
+    int id = 0;
+    for (int i = 0; i < LW_MAX_XSLT; i++)
+        if (!lw_xslt[i]) { id = i + 1; break; }
+    if (!id) return 0;
+    LeptrisXslt x = leptris_xslt_parse(text, len);
+    if (!x) return 0;
+    lw_xslt[id - 1] = x;
+    return id;
+}
+
+void leptris_wasm_xslt_close(int id) {
+    if (id < 1 || id > LW_MAX_XSLT) return;
+    if (lw_xslt[id - 1]) {
+        leptris_xslt_free(lw_xslt[id - 1]);
+        lw_xslt[id - 1] = NULL;
+    }
+}
+
+/* Transform a registered document and hand back the SERIALIZED result
+ * (top-level text nodes and result fragments preserved — the engine's
+ * apply_string contract). The engine string is copied out so the host
+ * frees with free_str. NULL = stale stylesheet/document id or a
+ * transform failure (leptris_wasm_last_error says why). */
+char* leptris_wasm_xslt_apply(int id, int doc_id) {
+    LeptrisXslt x = lw_xslt_at(id);
+    LeptrisDocument doc = lw_doc_at(doc_id);
+    if (!x || !doc) return NULL;
+    char* out = leptris_xslt_apply_string(x, doc);
+    if (!out) return NULL;
+    char* copy = lw_strdup(out);
+    leptris_free_string(out);
+    return copy;
+}
+
+/* ---- XQuery face (leptris-ts#147) -----------------------------------
+ * Compiled XQuery 1.0 queries live in their own registry addressed by
+ * 1-based ids (16 live queries), mirroring the schema registries. The
+ * engine reuses the XPath result type for query results, so the full
+ * face emits the same JSON shape as leptris_wasm_xpath_full and the
+ * string face the same string value as leptris_wasm_xpath. */
+
+#define LW_MAX_XQUERY 16
+
+static LeptrisXQuery lw_xquery[LW_MAX_XQUERY];
+
+static LeptrisXQuery lw_xquery_at(int id) {
+    if (id < 1 || id > LW_MAX_XQUERY) return NULL;
+    return lw_xquery[id - 1];
+}
+
+/* Compile a query (prolog + body). 0 = syntax error (the diagnostic
+ * rides leptris_wasm_last_error) or a full registry. */
+int leptris_wasm_xquery_compile(const char* text, size_t len) {
+    if (!text || !len) return 0;
+    int id = 0;
+    for (int i = 0; i < LW_MAX_XQUERY; i++)
+        if (!lw_xquery[i]) { id = i + 1; break; }
+    if (!id) return 0;
+    LeptrisXQuery q = leptris_xquery_parse(text, len);
+    if (!q) return 0;
+    lw_xquery[id - 1] = q;
+    return id;
+}
+
+void leptris_wasm_xquery_close(int id) {
+    if (id < 1 || id > LW_MAX_XQUERY) return;
+    if (lw_xquery[id - 1]) {
+        leptris_xquery_free(lw_xquery[id - 1]);
+        lw_xquery[id - 1] = NULL;
+    }
+}
+
+/* Evaluate against a registered document (document root as the
+ * context item). NULL = stale query/document id, evaluation failure
+ * (leptris_wasm_last_error says why), or allocation failure. */
+char* leptris_wasm_xquery_eval(int id, int doc_id) {
+    LeptrisXQuery q = lw_xquery_at(id);
+    LeptrisDocument doc = lw_doc_at(doc_id);
+    if (!q || !doc) return NULL;
+    LeptrisXPathResult r = leptris_xquery_eval(q, doc, NULL);
+    if (!r) return NULL;
+    char* json = lw_xpath_result_json(r);
+    leptris_xpath_result_free(r);
+    return json;
+}
+
+/* The string-value form (leptris_wasm_xpath parity): nodesets yield
+ * the first item's string value, atomics their string form. NULL =
+ * stale ids, evaluation failure, or no string form. */
+char* leptris_wasm_xquery_eval_string(int id, int doc_id) {
+    LeptrisXQuery q = lw_xquery_at(id);
+    LeptrisDocument doc = lw_doc_at(doc_id);
+    if (!q || !doc) return NULL;
+    LeptrisXPathResult r = leptris_xquery_eval(q, doc, NULL);
+    if (!r) return NULL;
+    char* s = leptris_xpath_result_string(r);
+    leptris_xpath_result_free(r);
+    return s;
+}
+
+/* ---- streaming face (leptris-ts#147): the StAX pull cursor ---------
+ * Pull parsers live in their own registry addressed by 1-based ids
+ * (16 live pullers), mirroring the schema registries. leptris_pull_new
+ * BORROWS its input bytes, so the bridge keeps its own copy alive for
+ * the puller's lifetime (freed at pull_close, after the puller).
+ *
+ * Events cross as JSON objects — {type, name?, text?, attrs?}, the
+ * ruby Pull::Event vocabulary (start_element | end_element | text |
+ * comment | cdata | pi | end_document | error | start_prefix |
+ * end_prefix); absent fields are omitted rather than nulled, and
+ * `attrs` rides only a start_element that carries attributes. Two
+ * deliveries: pull_next stages ONE event, pull_drain emits up to
+ * max_count events in a single crossing (the recorder bulk-drain shape
+ * hosts use to dodge per-event marshalling). */
+
+#define LW_MAX_PULLS 16
+
+typedef struct {
+    LeptrisPullParser pull;
+    char* input; /* owned copy; the puller borrows these bytes */
+} LwPull;
+
+static LwPull lw_pulls[LW_MAX_PULLS];
+
+static LwPull* lw_pull_at(int id) {
+    if (id < 1 || id > LW_MAX_PULLS) return NULL;
+    return lw_pulls[id - 1].pull ? &lw_pulls[id - 1] : NULL;
+}
+
+static const char* lw_pull_type_name(int type) {
+    switch (type) {
+    case LEPTRIS_PULL_START_ELEMENT: return "start_element";
+    case LEPTRIS_PULL_END_ELEMENT: return "end_element";
+    case LEPTRIS_PULL_TEXT: return "text";
+    case LEPTRIS_PULL_COMMENT: return "comment";
+    case LEPTRIS_PULL_CDATA: return "cdata";
+    case LEPTRIS_PULL_PI: return "pi";
+    case LEPTRIS_PULL_END_DOCUMENT: return "end_document";
+    case LEPTRIS_PULL_ERROR: return "error";
+    case LEPTRIS_PULL_START_PREFIX: return "start_prefix";
+    case LEPTRIS_PULL_END_PREFIX: return "end_prefix";
+    default: return "unknown";
+    }
+}
+
+/* One event as a JSON object body. Attribute accessors serve only the
+ * event leptris_pull_next just returned, so the attrs object is read
+ * here — never by the host, one crossing later. */
+static int lw_pull_event_json(LwJson* out, LeptrisPullParser pull,
+                              const LeptrisPullEvent* ev) {
+    int ok = LW_JSON(out, "{\"type\":") &&
+             lw_json_string(out, lw_pull_type_name((int)ev->type));
+    if (ok && ev->name)
+        ok = LW_JSON(out, ",\"name\":\"") &&
+             lw_json_string_body_n(out, ev->name, strlen(ev->name)) &&
+             LW_JSON(out, "\"");
+    if (ok && ev->text)
+        ok = LW_JSON(out, ",\"text\":\"") &&
+             lw_json_string_body_n(out, ev->text, ev->text_len) &&
+             LW_JSON(out, "\"");
+    if (ok && ev->type == LEPTRIS_PULL_START_ELEMENT) {
+        size_t n = leptris_pull_attr_count(pull);
+        if (n) {
+            ok = LW_JSON(out, ",\"attrs\":{");
+            for (size_t i = 0; ok && i < n; i++) {
+                const char* name = leptris_pull_attr_name(pull, i);
+                const char* value = leptris_pull_attr_value(pull, i);
+                ok = (i ? LW_JSON(out, ",") : 1) &&
+                     lw_json_string(out, name ? name : "") &&
+                     LW_JSON(out, ":") &&
+                     lw_json_string(out, value ? value : "");
+            }
+            if (ok) ok = LW_JSON(out, "}");
+        }
+    }
+    return ok && LW_JSON(out, "}");
+}
+
+/* 0 = the puller could not be created (empty input, OOM) or the
+ * registry is full. */
+int leptris_wasm_pull_open(const char* xml, size_t len) {
+    if (!xml || !len) return 0;
+    int id = 0;
+    for (int i = 0; i < LW_MAX_PULLS; i++)
+        if (!lw_pulls[i].pull) { id = i + 1; break; }
+    if (!id) return 0;
+    char* input = (char*)malloc(len + 1);
+    if (!input) return 0;
+    memcpy(input, xml, len);
+    input[len] = '\0';
+    LeptrisPullParser pull = leptris_pull_new(input, len);
+    if (!pull) {
+        free(input);
+        return 0;
+    }
+    lw_pulls[id - 1].pull = pull;
+    lw_pulls[id - 1].input = input;
+    return id;
+}
+
+/* The next event as a JSON object. A malloc'd EMPTY string means the
+ * stream is exhausted; NULL means a stale pull id or allocation
+ * failure. The engine's final events are end_document on success and
+ * {type:"error", text:message} on a malformed document. */
+char* leptris_wasm_pull_next(int id) {
+    LwPull* slot = lw_pull_at(id);
+    if (!slot) return NULL;
+    const LeptrisPullEvent* ev = leptris_pull_next(slot->pull);
+    if (!ev) return lw_strdup("");
+    LwJson out = {NULL, 0, 0};
+    if (!lw_pull_event_json(&out, slot->pull, ev)) {
+        free(out.data);
+        return NULL;
+    }
+    return out.data;
+}
+
+/* Drain up to max_count events (0 = the rest of the stream) as ONE
+ * JSON array — a single crossing per batch. NULL = stale pull id or
+ * allocation failure. */
+char* leptris_wasm_pull_drain(int id, size_t max_count) {
+    LwPull* slot = lw_pull_at(id);
+    if (!slot) return NULL;
+    LwJson out = {NULL, 0, 0};
+    int ok = LW_JSON(&out, "[");
+    size_t emitted = 0;
+    while (ok && (!max_count || emitted < max_count)) {
+        const LeptrisPullEvent* ev = leptris_pull_next(slot->pull);
+        if (!ev) break;
+        if (emitted && !LW_JSON(&out, ",")) { ok = 0; break; }
+        if (!lw_pull_event_json(&out, slot->pull, ev)) { ok = 0; break; }
+        emitted++;
+    }
+    if (!ok || !LW_JSON(&out, "]")) {
+        free(out.data);
+        return NULL;
+    }
+    return out.data;
+}
+
+void leptris_wasm_pull_close(int id) {
+    if (id < 1 || id > LW_MAX_PULLS) return;
+    /* The puller first: its one-shot event strings borrow the input. */
+    if (lw_pulls[id - 1].pull) {
+        leptris_pull_free(lw_pulls[id - 1].pull);
+        lw_pulls[id - 1].pull = NULL;
+    }
+    free(lw_pulls[id - 1].input);
+    lw_pulls[id - 1].input = NULL;
+}
+
