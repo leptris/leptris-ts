@@ -4,7 +4,7 @@
 // evaluation. Documents live in the wasm registry addressed by an
 // integer id; load/close bracket their lifetime.
 
-export const VERSION = "1.10.8";
+export const VERSION = "1.10.18";
 
 export class XmlError extends Error {
   constructor(message, line, column) {
@@ -28,6 +28,22 @@ export class SchematronError extends XmlError {
   constructor(message, line, column) {
     super(message, line, column);
     this.name = "SchematronError";
+  }
+}
+
+/** Stylesheet compilation/transformation failure (XSLT face). */
+export class XsltError extends XmlError {
+  constructor(message, line, column) {
+    super(message, line, column);
+    this.name = "XsltError";
+  }
+}
+
+/** Query compilation/evaluation failure (XQuery face). */
+export class XqueryError extends XmlError {
+  constructor(message, line, column) {
+    super(message, line, column);
+    this.name = "XqueryError";
   }
 }
 
@@ -1237,3 +1253,247 @@ export async function planClose(planId) {
   await init();
   return planCloseSync(planId);
 }
+
+/* ---- XSLT face (leptris-ts#147) -------------------------------------
+ * Compiled stylesheets live in their own wasm registry addressed by
+ * integer ids (16 live stylesheets); source documents are documents
+ * already loaded with load(). The engine reads the XSLT version off
+ * the stylesheet root's @version, so the same compile/apply pair
+ * serves the 1.0 and the 3.0 engine (xsl:iterate, xsl:map,
+ * accumulators and the rest ride the 3.0 path). */
+
+/** Compile a stylesheet. Throws XsltError with the engine's detail on
+ * a malformed stylesheet. Returns the stylesheet id for xsltApply. */
+export function xsltCompileSync(stylesheet) {
+  requireInitialized();
+  const { buf, len } = encBytes(stylesheet);
+  try {
+    const id = theMod._leptris_wasm_xslt_compile(buf, len);
+    if (!id) {
+      throw new XsltError(lastErrorMessage("xslt compile failed"), 0, 0);
+    }
+    return id;
+  } finally {
+    theMod._free(buf);
+  }
+}
+
+/** Free a compiled stylesheet; the id is stale afterwards. */
+export function xsltCloseSync(xsltId) {
+  requireInitialized();
+  theMod._leptris_wasm_xslt_close(xsltId);
+}
+
+/** Transform a loaded document with a compiled stylesheet; returns
+ * the serialized result (top-level text nodes and result fragments
+ * preserved — the engine's apply_string contract). Throws XsltError
+ * on a stale stylesheet/document id or a transform failure. */
+export function xsltApplySync(xsltId, docId) {
+  requireInitialized();
+  const ptr = theMod._leptris_wasm_xslt_apply(xsltId, docId);
+  if (!ptr) {
+    throw new XsltError(lastErrorMessage("xslt apply failed"), 0, 0);
+  }
+  return readStr(ptr, true);
+}
+
+export async function xsltCompile(stylesheet) {
+  await init();
+  return xsltCompileSync(stylesheet);
+}
+export async function xsltApply(xsltId, docId) {
+  await init();
+  return xsltApplySync(xsltId, docId);
+}
+export async function xsltClose(xsltId) {
+  await init();
+  return xsltCloseSync(xsltId);
+}
+
+/* ---- XQuery face (leptris-ts#147) -----------------------------------
+ * Compiled XQuery 1.0 queries live in their own wasm registry (16 live
+ * queries). The engine reuses the XPath result type, so xqueryEval
+ * answers the xpathFull shape and xqueryString the string value;
+ * xquery is the fused expr-against-document form (compile + evaluate
+ * + free in one call). */
+
+/** Compile a query (prolog + body). Throws XqueryError with the
+ * engine's detail on a syntax error. Returns the query id. */
+export function xqueryCompileSync(query) {
+  requireInitialized();
+  const { buf, len } = encBytes(query);
+  try {
+    const id = theMod._leptris_wasm_xquery_compile(buf, len);
+    if (!id) {
+      throw new XqueryError(lastErrorMessage("xquery parse failed"), 0, 0);
+    }
+    return id;
+  } finally {
+    theMod._free(buf);
+  }
+}
+
+/** Free a compiled query; the id is stale afterwards. */
+export function xqueryCloseSync(queryId) {
+  requireInitialized();
+  theMod._leptris_wasm_xquery_close(queryId);
+}
+
+/** Evaluate a compiled query against a loaded document (the document
+ * root is the context item): the xpathFull result shape — {kind,
+ * string, boolean, number, nodes}. Throws XqueryError on a stale
+ * query/document id or an evaluation failure. */
+export function xqueryEvalSync(queryId, docId) {
+  requireInitialized();
+  const ptr = theMod._leptris_wasm_xquery_eval(queryId, docId);
+  if (!ptr) {
+    throw new XqueryError(
+      lastErrorMessage("xquery evaluation failed"), 0, 0);
+  }
+  return JSON.parse(readStr(ptr, true));
+}
+
+/** The string-value form (xpath parity): nodesets yield the first
+ * item's string value, atomics their string form. null = no string
+ * form or an evaluation failure. */
+export function xqueryStringSync(queryId, docId) {
+  requireInitialized();
+  const ptr = theMod._leptris_wasm_xquery_eval_string(queryId, docId);
+  if (!ptr) return null;
+  return readStr(ptr, true);
+}
+
+/** Fused compile + evaluate + free: `expr` against a loaded document,
+ * answering the same shape as xqueryEvalSync. The registry slot is
+ * released before returning — reuse a compiled id for hot loops. */
+export function xquerySync(docId, expr) {
+  requireInitialized();
+  const queryId = xqueryCompileSync(expr);
+  try {
+    return xqueryEvalSync(queryId, docId);
+  } finally {
+    xqueryCloseSync(queryId);
+  }
+}
+
+export async function xqueryCompile(query) {
+  await init();
+  return xqueryCompileSync(query);
+}
+export async function xqueryClose(queryId) {
+  await init();
+  return xqueryCloseSync(queryId);
+}
+export async function xqueryEval(queryId, docId) {
+  await init();
+  return xqueryEvalSync(queryId, docId);
+}
+export async function xqueryString(queryId, docId) {
+  await init();
+  return xqueryStringSync(queryId, docId);
+}
+export async function xquery(docId, expr) {
+  await init();
+  return xquerySync(docId, expr);
+}
+
+/* ---- streaming face (leptris-ts#147): the pull cursor --------------
+ * Pull parsers live in their own wasm registry addressed by integer
+ * ids (16 live pullers). pullNext advances one event per call;
+ * pullDrain delivers up to maxCount events (0 or omitted = the rest of
+ * the stream) in ONE crossing; streamEvents is the one-shot bulk drain
+ * of a whole document (the yeptris-wasm events() shape).
+ *
+ * Events are {type, name?, text?, attrs?} — the ruby Pull::Event
+ * vocabulary: type is one of start_element | end_element | text |
+ * comment | cdata | pi | end_document | error | start_prefix |
+ * end_prefix; name carries the element name or the PI target / prefix;
+ * text the text, comment, CDATA, PI data, namespace URI or parse
+ * message; attrs (start_element with attributes only) is a plain
+ * {name: value} object. Absent fields are omitted, never null. */
+
+/** Open a pull cursor over a document. The engine's puller borrows its
+ * input, so the bridge holds its own copy until pullClose. Returns
+ * the pull id. Throws XmlError on empty input or a full registry. */
+export function pullOpenSync(xml) {
+  requireInitialized();
+  const { buf, len } = encBytes(xml);
+  try {
+    const id = theMod._leptris_wasm_pull_open(buf, len);
+    if (!id) {
+      throw new XmlError(
+        lastErrorMessage("pull: empty input or registry exhausted"), 0, 0);
+    }
+    return id;
+  } finally {
+    theMod._free(buf);
+  }
+}
+
+/** The next event, or null once the stream is exhausted (the engine's
+ * last events are end_document, or {type:"error", text} on a malformed
+ * document). Throws XmlError on a stale pull id. */
+export function pullNextSync(pullId) {
+  requireInitialized();
+  const ptr = theMod._leptris_wasm_pull_next(pullId);
+  if (!ptr) throw new XmlError("pull: invalid pull id", 0, 0);
+  const json = readStr(ptr, true);
+  return json ? JSON.parse(json) : null;
+}
+
+/** Up to maxCount events in one crossing (0 or omitted = drain the
+ * rest of the stream), in stream order. Throws XmlError on a stale
+ * pull id. */
+export function pullDrainSync(pullId, maxCount = 0) {
+  requireInitialized();
+  const cap = maxCount > 0 ? Math.floor(maxCount) : 0;
+  const ptr = theMod._leptris_wasm_pull_drain(pullId, cap);
+  if (!ptr) throw new XmlError("pull: invalid pull id", 0, 0);
+  return JSON.parse(readStr(ptr, true));
+}
+
+/** Release a pull cursor; the id is stale afterwards. */
+export function pullCloseSync(pullId) {
+  requireInitialized();
+  theMod._leptris_wasm_pull_close(pullId);
+}
+
+/** Every event of `xml` in one call (open + drain + close): the
+ * streaming counterpart of tree(), for documents too large to hold a
+ * tree. Throws XmlError when the stream ends in a parse error (the
+ * engine's message); the raw error event stays reachable through the
+ * pullNext cursor for callers who prefer to inspect it. */
+export function streamEventsSync(xml) {
+  requireInitialized();
+  const pullId = pullOpenSync(xml);
+  try {
+    const events = pullDrainSync(pullId, 0);
+    const failed = events.find((ev) => ev.type === "error");
+    if (failed) throw new XmlError(failed.text || "parse failed", 0, 0);
+    return events;
+  } finally {
+    pullCloseSync(pullId);
+  }
+}
+
+export async function pullOpen(xml) {
+  await init();
+  return pullOpenSync(xml);
+}
+export async function pullNext(pullId) {
+  await init();
+  return pullNextSync(pullId);
+}
+export async function pullDrain(pullId, maxCount) {
+  await init();
+  return pullDrainSync(pullId, maxCount);
+}
+export async function pullClose(pullId) {
+  await init();
+  return pullCloseSync(pullId);
+}
+export async function streamEvents(xml) {
+  await init();
+  return streamEventsSync(xml);
+}
+

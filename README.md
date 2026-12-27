@@ -227,3 +227,56 @@ string-in helpers over the same C14N options as `canonicalize`.
 handles (opaque engine addresses returned by `createElementSync`,
 `createTextSync`, `rootHandleSync`) feed `setAttributeSync`,
 `appendChildSync` and `nodeDigestSync`.
+
+## XSLT, XQuery, and streaming (leptris-ts#147)
+
+Stylesheets and queries compile once into their own registries (16
+live handles each) and apply to any number of loaded documents; the
+streaming face is a pull cursor over the engine's `leptris_pull_*`
+parser. Every face has a `Sync` twin (after `await init()`).
+
+```js
+import { init, load, close, xsltCompile, xsltApply, xsltCloseSync,
+         xqueryCompile, xqueryEval, xqueryString, xqueryCloseSync,
+         xquery, pullOpen, pullNext, pullClose, pullDrain,
+         streamEvents } from "leptris";
+
+await init();
+
+// XSLT 1.0 and 3.0 — the engine reads the version off the stylesheet
+// root's @version, so xsl:iterate / xsl:map / accumulators ride the
+// same compile/apply pair.
+const sheet = await xsltCompile(
+  '<xsl:stylesheet version="3.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">' +
+  '<xsl:template match="/"><o><xsl:iterate select="//i">' +
+  '<k><xsl:value-of select="."/></k></xsl:iterate></o></xsl:template></xsl:stylesheet>');
+const doc = await load("<r><i>a</i><i>b</i></r>");
+console.log(await xsltApply(sheet, doc)); // serialized result, xml declaration included
+xsltCloseSync(sheet);
+
+// XQuery 1.0 — compiled queries answer the xpathFull result shape;
+// xquery(doc, expr) is the fused compile + evaluate + free form.
+const q = await xqueryCompile("for $i in //i return string($i)");
+console.log(await xqueryString(q, doc));  // "a"
+console.log(await xqueryEval(q, doc));    // {kind, string, boolean, number, nodes}
+xqueryCloseSync(q);
+console.log(await xquery(doc, "count(//i)")); // result shape, number 2
+
+// Streaming — pullNext walks one event per call, pullDrain batches
+// them in one crossing, streamEvents drains a whole document
+// ({type, name?, text?, attrs?} — ruby Pull::Event vocabulary).
+console.log(await streamEvents("<r a='1'><c>x</c></r>"));
+// [{type:"start_element", name:"r", attrs:{a:"1"}}, ...]
+const pull = await pullOpen("<r><a/><b/></r>");
+console.log(await pullNext(pull));         // start_element r
+console.log((await pullDrain(pull, 2)).length);
+await pullClose(pull);
+
+await close(doc);
+```
+
+`streamEvents` throws `XmlError` when the stream ends in a parse error;
+the raw `{type:"error", text}` event stays reachable through the
+`pullNext` cursor. `xsltCompile` failures throw `XsltError`,
+`xqueryCompile` / `xqueryEval` failures throw `XqueryError` (both
+extend `XmlError`).
