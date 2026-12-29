@@ -245,9 +245,127 @@ export async function tree(id) {
 /** Return the same snapshot synchronously after awaiting init(). */
 export function treeSync(id) {
   requireInitialized();
-  const ptr = theMod._leptris_wasm_tree(id);
+  const ptr = theMod._leptris_wasm_tree_bin(id);
   if (!ptr) throw new XmlError("tree export failed", 0, 0);
-  return JSON.parse(readStr(ptr, true));
+  try {
+    return decodeTreeSnapshot(ptr);
+  } finally {
+    theMod._leptris_wasm_free_str(ptr);
+  }
+}
+
+/* ---- binary tree snapshot decoder (leptris-ts#158) ------------------
+ * Mirrors the wire layout documented at leptris_wasm_tree_bin in
+ * src/leptris_wasm.c. The snapshot objects are identical to the JSON
+ * export's: same node kinds, property order, attribute triples, and
+ * null-vs-empty string distinction. The string blob is decoded once
+ * with TextDecoder; when it holds non-ASCII bytes, a byte->UTF-16
+ * index map keeps substring slicing exact (UTF-8 length -> 1 or 2
+ * UTF-16 code units). */
+const TREE_DECODER = new TextDecoder("utf-8");
+
+function decodeTreeSnapshot(ptr) {
+  const heap = theMod.HEAPU8;
+  const dv = new DataView(heap.buffer, ptr);
+  const structLen = dv.getUint32(0, true);
+  const strLen = dv.getUint32(4, true);
+  const flags = dv.getUint32(8, true);
+  const structEnd = 12 + structLen;
+  const strStart = 12 + structLen;
+  let strText = "";
+  let u16 = null;
+  if (strLen > 0) {
+    const base = ptr + strStart;
+    strText = TREE_DECODER.decode(heap.subarray(base, base + strLen));
+    if ((flags & 1) === 0) {
+      u16 = new Uint32Array(strLen + 1);
+      let pos = 0;
+      let units = 0;
+      while (pos < strLen) {
+        u16[pos] = units;
+        const c = heap[base + pos];
+        if (c < 0x80) {
+          pos += 1;
+          units += 1;
+        } else if (c < 0xE0) {
+          if (pos + 1 <= strLen) u16[pos + 1] = units;
+          pos += 2;
+          units += 1;
+        } else if (c < 0xF0) {
+          if (pos + 1 <= strLen) u16[pos + 1] = units;
+          if (pos + 2 <= strLen) u16[pos + 2] = units;
+          pos += 3;
+          units += 1;
+        } else {
+          if (pos + 1 <= strLen) u16[pos + 1] = units;
+          if (pos + 2 <= strLen) u16[pos + 2] = units;
+          if (pos + 3 <= strLen) u16[pos + 3] = units;
+          pos += 4;
+          units += 2;
+        }
+      }
+      u16[strLen] = units;
+    }
+  }
+  const readString = (off, len) => {
+    if (off === 0xFFFFFFFF) return null;
+    return u16
+      ? strText.substring(u16[off], u16[off + len])
+      : strText.substring(off, off + len);
+  };
+  let pos = 12;
+  const childrenStack = [];
+  let root = null;
+  while (pos < structEnd) {
+    const kind = dv.getUint8(pos++);
+    if (kind === 0) {
+      childrenStack.pop();
+      if (childrenStack.length === 0) break;
+      continue;
+    }
+    let node;
+    if (kind === 1) {
+      const prefix = readString(dv.getUint32(pos, true), dv.getUint32(pos + 4, true));
+      const localName = readString(dv.getUint32(pos + 8, true), dv.getUint32(pos + 12, true));
+      const namespaceURI = readString(dv.getUint32(pos + 16, true), dv.getUint32(pos + 20, true));
+      const attrCount = dv.getUint32(pos + 24, true);
+      pos += 28;
+      const attributes = new Array(attrCount);
+      for (let i = 0; i < attrCount; i++) {
+        const aName = readString(dv.getUint32(pos, true), dv.getUint32(pos + 4, true));
+        const aValue = readString(dv.getUint32(pos + 8, true), dv.getUint32(pos + 12, true));
+        const aNs = readString(dv.getUint32(pos + 16, true), dv.getUint32(pos + 20, true));
+        pos += 24;
+        attributes[i] = [aName, aValue, aNs];
+      }
+      const name = prefix && prefix.length ? prefix + ":" + localName : localName;
+      node = { kind: "element", name, localName, prefix, namespaceURI, attributes, children: [] };
+    } else if (kind === 5) {
+      const target = readString(dv.getUint32(pos, true), dv.getUint32(pos + 4, true));
+      const text = readString(dv.getUint32(pos + 8, true), dv.getUint32(pos + 12, true));
+      pos += 16;
+      node = { kind: "pi", target, text };
+    } else if (kind === 6) {
+      const name = readString(dv.getUint32(pos, true), dv.getUint32(pos + 4, true));
+      pos += 8;
+      node = { kind: "entity", name };
+    } else if (kind === 2 || kind === 3 || kind === 4) {
+      const text = readString(dv.getUint32(pos, true), dv.getUint32(pos + 4, true));
+      pos += 8;
+      const kindName = kind === 2 ? "text" : kind === 3 ? "cdata" : "comment";
+      node = { kind: kindName, text };
+    } else {
+      throw new XmlError("tree export failed", 0, 0);
+    }
+    if (childrenStack.length === 0) {
+      root = node;
+    } else {
+      childrenStack[childrenStack.length - 1].push(node);
+    }
+    if (kind === 1) childrenStack.push(node.children);
+  }
+  if (!root) throw new XmlError("tree export failed", 0, 0);
+  return root;
 }
 
 /* ---- write face: create/set/attach (leptris-ts) -------------------
