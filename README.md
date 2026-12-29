@@ -46,6 +46,94 @@ npm test
 encoding table covers UTF-8 only. Documents cap at the bridge's
 registry size (64 live documents).
 
+## Benchmarks
+
+`benchmark/benchmark.mjs` compares the compiled wasm package against
+[fast-xml-parser](https://www.npmjs.com/package/fast-xml-parser) and
+[libxmljs](https://www.npmjs.com/package/libxmljs) on shared fixtures.
+`SMALL`/`MEDIUM` are byte-identical to the Ruby matrix
+(`leptris-ruby/benchmark/leptris_vs_nokogiri.rb`) and the Python matrix
+(`leptris-py/benchmarks/matrix.py`); `attr-heavy` and `text-heavy`
+stress attribute scanning and character-data copying. The fixture
+strings are deterministic and live in `benchmark/fixtures.mjs`.
+
+```sh
+npm ci                     # Node 20/22; libxmljs 1.0.11 does not build on Node 24
+ENGINESRC=../leptris/src ./build.sh
+npm run benchmark          # node --expose-gc benchmark/benchmark.mjs
+node --expose-gc benchmark/benchmark.mjs --json benchmark-results.json
+```
+
+If a competitor cannot load (libxmljs on Node 24, or `npm ci` not run),
+its rows print `skip` with the reason instead of failing the run.
+
+Rows (same iteration counts as the Ruby/Python matrices where they
+overlap):
+
+- **parse small / medium / attr-heavy / text-heavy** — parse into the
+  library's native representation and drop it.
+- **walk+read** — traverse the parsed `MEDIUM` tree reading every
+  node's name, attributes and text (leptris: `treeSync` snapshot walk;
+  libxmljs: `childNodes` DOM walk; fast-xml-parser: `preserveOrder`
+  object walk).
+- **xpath** — `count(//book)`, `//book`, `//book[@id='50']`,
+  `//book[price > 50]`, `//author | //title` against the parsed
+  `MEDIUM` document (leptris: the package's async `xpath()`; libxmljs:
+  `find()`; fast-xml-parser has no XPath engine).
+- **serialize** — compact XML emit of the parsed `MEDIUM` document
+  (leptris `xmlSync`; libxmljs `toString({format:false,
+  declaration:false})`; fast-xml-parser `XMLBuilder`).
+
+Every library is configured to build the same tree: attributes kept,
+text left as strings, no trimming, and compact fixtures with no
+inter-element whitespace. fast-xml-parser has no XPath engine, and
+libxmljs `find()` returns nodesets only (no scalar `count()` result),
+so those cells print `skip` and carry a reason in the JSON. Losses are
+results — nothing is muted.
+
+Output: an environment header (node, platform, loadavg, library
+versions, fixture bytes), a µs/iteration table with a winner column, an
+ops/s table, and a JSON dump after the `--- results json ---` marker:
+
+```json
+{
+  "node": "v22.x", "platform": "linux x64",
+  "libs": { "leptris": {"package_version": "0.1.132", "engine_version": "1.10.25", "wasm_bytes": 1344133} },
+  "fixtures": { "small": 431, "medium": 12293, "attr-heavy": 85324, "text-heavy": 108405 },
+  "iterations": { "parse medium": 1000 },
+  "results": [{ "op": "parse medium", "lib": "leptris", "us": 101.45, "ops_per_sec": 9857 }]
+}
+```
+
+`--json <path>` writes the same artifact to a file. The Benchmark
+workflow (`.github/workflows/benchmark.yml`) runs the matrix nightly
+and on dispatch on `ubuntu-latest` and `macos-latest` with Node 22
+(libxmljs 1.0.11 has no Node 24 build) and uploads
+`ts-benchmark-results-<os>` artifacts (JSON + text, 90-day retention).
+
+## Wasm size budget
+
+`build.sh` emits `dist/leptris.mjs` (ES module glue) and
+`dist/leptris.wasm` (the engine payload). The wasm size is gated in CI
+against `wasm-size-budget.json` — raw bytes with 5% headroom over the
+recorded baseline:
+
+| engine | package | emsdk | wasm bytes | wasm gzip9 | glue bytes | budget bytes |
+|--------|---------|-------|------------|------------|------------|--------------|
+| 1.10.25 | 0.1.132 | 3.1.74 | 1,344,133 | 513,125 | 144,269 | 1,411,340 |
+
+```sh
+ENGINESRC=../leptris/src ./build.sh
+npm run size               # node scripts/wasm-size-check.mjs
+```
+
+`scripts/wasm-size-check.mjs` prints the scorecard (wasm raw + gzip,
+glue, budget use) and exits non-zero when `dist/leptris.wasm` exceeds
+`budget_bytes` by even one byte. It runs in `ci.yml` on every push/PR
+and in `benchmark.yml`. Raise `budget_bytes` deliberately in the PR
+that justifies the growth; the baseline block records the engine,
+package, emsdk and measured sizes it was recorded against.
+
 ## Status
 
 Published to npm as **`leptris`** (tag-triggered CI build). Source

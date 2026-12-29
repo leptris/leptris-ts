@@ -1,0 +1,67 @@
+# Wasm benchmark matrix + size budget: leptris (WebAssembly) vs
+# fast-xml-parser and libxmljs on the shared fixtures. Nightly +
+# manual; results feed the site scoreboard (the site consumes these
+# artifacts only — hand-measured numbers do not go on the site).
+
+name: Benchmark
+
+on:
+  schedule:
+    - cron: '53 4 * * *'
+  workflow_dispatch:
+
+# Benchmarks: concurrent runs skew each other; newest wins.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  matrix:
+    name: matrix (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          # Node 22: libxmljs 1.0.11 has no Node 24 build (its nan
+          # target fails to compile against Node 24's V8 API); Node 22
+          # builds/installs cleanly on both runners.
+          node-version: 22
+          cache: npm
+      - name: Engine sources (pinned release)
+        run: git clone --depth 1 --branch "v${ENGINE_VERSION}" https://github.com/leptris/leptris.git leptris
+        env:
+          ENGINE_VERSION: "1.10.25"
+      - uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: 3.1.74
+      - name: Build (zero-warning gate)
+        run: |
+          ENGINESRC=$GITHUB_WORKSPACE/leptris/src ./build.sh 2>&1 | tee build.log
+          ! grep -q "warning:" build.log || {
+            echo "::error::emcc emitted warnings — wasm32 portability class, fix in leptris/leptris"
+            exit 1
+          }
+      - name: Wasm size budget
+        run: npm run size
+      - name: Install benchmark dependencies
+        run: npm ci
+      - name: Run benchmark matrix
+        run: |
+          node --expose-gc benchmark/benchmark.mjs \
+            --json "benchmark-results-${{ matrix.os }}.json" \
+            | tee "benchmark-results-${{ matrix.os }}.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ts-benchmark-results-${{ matrix.os }}
+          path: |
+            benchmark-results-${{ matrix.os }}.json
+            benchmark-results-${{ matrix.os }}.txt
+          retention-days: 90

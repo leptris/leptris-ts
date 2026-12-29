@@ -43,6 +43,10 @@ jobs:
             echo "::error::emcc emitted warnings — wasm32 portability class, fix in leptris/leptris"
             exit 1
           }
+      - name: Wasm size budget
+        # dist/leptris.wasm must stay within wasm-size-budget.json;
+        # fails the lane when the payload grows past the documented cap.
+        run: npm run size
       - name: Test
         # The full package script (test/*.test.mjs + test/test.mjs) —
         # a single-file invocation let stale specs rot unnoticed.
