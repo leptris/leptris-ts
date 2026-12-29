@@ -91,6 +91,15 @@ libxmljs `find()` returns nodesets only (no scalar `count()` result),
 so those cells print `skip` and carry a reason in the JSON. Losses are
 results — nothing is muted.
 
+`walk+read` measures each library's read face on an already-parsed
+document, and the representations differ: fast-xml-parser walks plain
+JS objects that its parse row already built (its parse row is
+correspondingly heavier), libxmljs walks its C DOM through per-node FFI
+calls, and leptris keeps the DOM in wasm and marshals it into JS
+snapshot objects in `treeSync` (its parse row is correspondingly
+lighter). Compare the parse + walk+read totals when weighing the
+representations.
+
 Output: an environment header (node, platform, loadavg, library
 versions, fixture bytes), a µs/iteration table with a winner column, an
 ops/s table, and a JSON dump after the `--- results json ---` marker:
@@ -120,7 +129,7 @@ recorded baseline:
 
 | engine | package | emsdk | wasm bytes | wasm gzip9 | glue bytes | budget bytes |
 |--------|---------|-------|------------|------------|------------|--------------|
-| 1.10.25 | 0.1.132 | 3.1.74 | 1,344,133 | 513,125 | 144,269 | 1,411,340 |
+| 1.10.25 | 0.1.132 | 3.1.74 | 1,347,819 | 514,398 | 144,413 | 1,411,340 |
 
 ```sh
 ENGINESRC=../leptris/src ./build.sh
@@ -152,6 +161,12 @@ the engine's resolved namespace value. Child kinds are
 and epilog nodes are outside this root snapshot. Unsupported engine node kinds
 cause an error rather than being silently omitted. Snapshots remain valid after
 `close(doc)` and editing them does not mutate the document.
+
+`tree`/`treeSync` decode the engine's compact binary tree snapshot
+(record stream + one UTF-8 string blob, leptris-ts#158) directly into
+JS objects instead of parsing an intermediate JSON document; the
+snapshot shape is identical to the JSON export still available to raw
+wasm-module consumers as `_leptris_wasm_tree`.
 
 After initialization, synchronous operations are also available:
 

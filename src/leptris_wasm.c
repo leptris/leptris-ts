@@ -274,6 +274,224 @@ fail:
     return NULL;
 }
 
+/* ---- compact binary tree snapshot (leptris-ts#158) -----------------
+ * Same detached node graph as the JSON snapshot above, encoded as a flat
+ * record stream plus a contiguous UTF-8 string blob. The JSON export
+ * escapes every string byte and makes the host run JSON.parse over the
+ * whole tree; the binary layout writes raw UTF-8 bytes and fixed-width
+ * little-endian integers so the host decodes the string blob once
+ * (TextDecoder) and builds the JS objects directly. This is the
+ * treeSync() path; leptris_wasm_tree() stays the JSON export (raw
+ * wasm-module consumers and tests use it directly).
+ *
+ * Layout (little-endian):
+ *   header: u32 struct_len, u32 str_len, u32 flags (bit 0 = all ASCII)
+ *   struct: records:
+ *     u8 kind: 0 end-children, 1 element, 2 text, 3 cdata, 4 comment,
+ *              5 pi, 6 entity
+ *     string ref: u32 offset, u32 length (offset 0xFFFFFFFF = null)
+ *     element: prefix ref, localName ref, namespaceURI ref,
+ *              u32 attr_count, attr_count x (name ref, value ref, ns ref)
+ *     text/cdata/comment: text ref
+ *     pi: target ref, text ref
+ *     entity: name ref
+ *   strings: concatenated UTF-8 bytes referenced by the refs.
+ *
+ * A NULL string ref is distinct from an empty string (offset valid,
+ * length 0); the attribute rules (raw declaration values, resolved
+ * namespace URI, source order) mirror lw_tree_attributes exactly. */
+typedef struct {
+    LwJson nodes;
+    LwJson strings;
+    int all_ascii;
+} LwBin;
+
+static int lw_bin_u8(LwBin* out, uint8_t value) {
+    return lw_json_bytes(&out->nodes, (const char*)&value, 1);
+}
+
+static int lw_bin_u32(LwBin* out, uint32_t value) {
+    unsigned char bytes[4];
+    bytes[0] = (unsigned char)(value & 0xffu);
+    bytes[1] = (unsigned char)((value >> 8) & 0xffu);
+    bytes[2] = (unsigned char)((value >> 16) & 0xffu);
+    bytes[3] = (unsigned char)((value >> 24) & 0xffu);
+    return lw_json_bytes(&out->nodes, (const char*)bytes, sizeof bytes);
+}
+
+static int lw_bin_string_ref(LwBin* out, const char* value, int nullable) {
+    if (!value) {
+        if (!nullable) return 0;
+        return lw_bin_u32(out, 0xFFFFFFFFu) && lw_bin_u32(out, 0);
+    }
+    size_t length = 0;
+    while (value[length]) {
+        if ((unsigned char)value[length] & 0x80) out->all_ascii = 0;
+        length++;
+    }
+    if (length > SIZE_MAX - out->strings.length) return 0;
+    if (!lw_bin_u32(out, (uint32_t)out->strings.length) ||
+        !lw_bin_u32(out, (uint32_t)length))
+        return 0;
+    return lw_json_bytes(&out->strings, value, length);
+}
+
+static int lw_tree_attributes_bin(LwBin* out, LeptrisElement element) {
+    size_t count = leptris_element_attributes_raw(element, NULL, NULL, 0);
+    if (!lw_bin_u32(out, (uint32_t)count)) return 0;
+    if (!count) return 1;
+    if (count > SIZE_MAX / sizeof(const char*) / 2) return 0;
+    const char** names = (const char**)malloc(count * 2 * sizeof(*names));
+    if (!names) return 0;
+    const char** values = names + count;
+    int ok = leptris_element_attributes_raw(element, names, values, count) == count;
+    LeptrisAttribute attribute = leptris_element_first_attribute(element);
+    for (size_t i = 0; ok && i < count; i++) {
+        const char* value = NULL;
+        const char* attr_ns = NULL;
+        int declaration = names[i] && (strcmp(names[i], "xmlns") == 0 ||
+                                       strncmp(names[i], "xmlns:", 6) == 0);
+        if (names[i]) {
+            if (declaration) {
+                value = values[i];
+            } else if (attribute) {
+                const char* name = leptris_attribute_get_name(attribute);
+                if (name && strcmp(name, names[i]) == 0) {
+                    value = leptris_attribute_get_value(element, attribute);
+                    attr_ns = leptris_attribute_namespace_uri(attribute);
+                    attribute = leptris_attribute_next(attribute);
+                }
+            }
+        }
+        if (ok) ok = lw_bin_string_ref(out, names[i], 0) &&
+                     lw_bin_string_ref(out, value, 0) &&
+                     lw_bin_string_ref(out, attr_ns, 1);
+    }
+    if (attribute) ok = 0;
+    free(names);
+    return ok;
+}
+
+/* Write a leaf completely, or an element through its attribute table
+ * (children follow as subsequent records, closed by kind 0). */
+static int lw_tree_node_bin(LwBin* out, LeptrisNodeRef node, int* element) {
+    *element = 0;
+    switch (leptris_node_get_type(node)) {
+    case LEPTRIS_NODE_TYPE_ELEMENT: {
+        LeptrisElement elem = leptris_node_as_element(node);
+        const char* local_name = NULL;
+        const char* prefix = NULL;
+        const char* uri = NULL;
+        if (!elem) return 0;
+        leptris_element_expanded_name(elem, &local_name, &prefix, &uri);
+        if (!local_name) return 0;
+        if (!lw_bin_u8(out, 1) ||
+            !lw_bin_string_ref(out, prefix, 1) ||
+            !lw_bin_string_ref(out, local_name, 0) ||
+            !lw_bin_string_ref(out, uri, 1) ||
+            !lw_tree_attributes_bin(out, elem)) return 0;
+        *element = 1;
+        return 1;
+    }
+    case LEPTRIS_NODE_TYPE_TEXT:
+        return lw_bin_u8(out, 2) &&
+               lw_bin_string_ref(out, leptris_text_node_get_content(node), 0);
+    case LEPTRIS_NODE_TYPE_CDATA:
+        return lw_bin_u8(out, 3) &&
+               lw_bin_string_ref(out, leptris_cdata_node_get_content(node), 0);
+    case LEPTRIS_NODE_TYPE_COMMENT:
+        return lw_bin_u8(out, 4) &&
+               lw_bin_string_ref(out, leptris_comment_node_get_content(node), 0);
+    case LEPTRIS_NODE_TYPE_PI: {
+        const char* text = leptris_pi_node_get_data(node);
+        return lw_bin_u8(out, 5) &&
+               lw_bin_string_ref(out, leptris_pi_node_get_target(node), 0) &&
+               lw_bin_string_ref(out, text ? text : "", 0);
+    }
+    case LEPTRIS_NODE_TYPE_ENTITY_REF:
+        return lw_bin_u8(out, 6) &&
+               lw_bin_string_ref(out, leptris_entity_ref_node_name(node), 0);
+    default:
+        return 0;
+    }
+}
+
+/* Detached root-element snapshot in the binary layout above. The caller
+ * frees it with free_str. NULL means invalid/empty document, unsupported
+ * node, or allocation failure — the same contract as leptris_wasm_tree. */
+char* leptris_wasm_tree_bin(int id) {
+    if (id < 1 || id > LW_MAX_DOCS || !lw_docs[id - 1]) return NULL;
+    LeptrisDocument doc = lw_docs[id - 1];
+    LeptrisNodeRef node = leptris_element_as_node(leptris_document_root(doc));
+    if (!node) return NULL;
+    LwBin out;
+    memset(&out, 0, sizeof out);
+    out.all_ascii = 1;
+    LwTreeFrame* stack = NULL;
+    size_t depth = 0;
+    size_t capacity = 0;
+    char* data = NULL;
+    for (;;) {
+        int element;
+        if (!lw_tree_node_bin(&out, node, &element)) goto done;
+        if (element) {
+            if (depth == capacity) {
+                size_t next = capacity ? capacity * 2 : 16;
+                if (capacity > SIZE_MAX / 2 || next > SIZE_MAX / sizeof(*stack))
+                    goto done;
+                LwTreeFrame* frames = (LwTreeFrame*)realloc(stack, next * sizeof(*stack));
+                if (!frames) goto done;
+                stack = frames;
+                capacity = next;
+            }
+            stack[depth].next_child = leptris_node_first_child(node);
+            stack[depth].has_child = 0;
+            depth++;
+        }
+        while (depth) {
+            LwTreeFrame* frame = &stack[depth - 1];
+            if (frame->next_child) {
+                node = frame->next_child;
+                frame->next_child = leptris_node_next_sibling(node);
+                break;
+            }
+            if (!lw_bin_u8(&out, 0)) goto done;
+            depth--;
+        }
+        if (!depth) break;
+    }
+    {
+        size_t nodes_len = out.nodes.length;
+        size_t strings_len = out.strings.length;
+        if (strings_len > SIZE_MAX - 12 ||
+            nodes_len > SIZE_MAX - 12 - strings_len)
+            goto done;
+        size_t total = 12 + nodes_len + strings_len;
+        data = (char*)malloc(total);
+        if (!data) goto done;
+        unsigned char* head = (unsigned char*)data;
+        head[0] = (unsigned char)(nodes_len & 0xffu);
+        head[1] = (unsigned char)((nodes_len >> 8) & 0xffu);
+        head[2] = (unsigned char)((nodes_len >> 16) & 0xffu);
+        head[3] = (unsigned char)((nodes_len >> 24) & 0xffu);
+        head[4] = (unsigned char)(strings_len & 0xffu);
+        head[5] = (unsigned char)((strings_len >> 8) & 0xffu);
+        head[6] = (unsigned char)((strings_len >> 16) & 0xffu);
+        head[7] = (unsigned char)((strings_len >> 24) & 0xffu);
+        head[8] = out.all_ascii ? 1u : 0u;
+        head[9] = 0;
+        head[10] = 0;
+        head[11] = 0;
+        if (nodes_len) memcpy(data + 12, out.nodes.data, nodes_len);
+        if (strings_len) memcpy(data + 12 + nodes_len, out.strings.data, strings_len);
+    }
+done:
+    free(stack);
+    free(out.nodes.data);
+    free(out.strings.data);
+    return data;
+}
+
 static int lw_slot(void) {
     for (int i = 0; i < LW_MAX_DOCS; i++)
         if (!lw_docs[i]) return i + 1;

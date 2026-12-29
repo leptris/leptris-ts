@@ -7,9 +7,9 @@
     "package_version": "0.1.132",
     "emsdk_version": "3.1.74",
     "recorded": "2026-12-30",
-    "wasm_bytes": 1344133,
-    "wasm_gzip_bytes": 513125,
-    "mjs_bytes": 144269,
-    "mjs_gzip_bytes": 26349
+    "wasm_bytes": 1347819,
+    "wasm_gzip_bytes": 514398,
+    "mjs_bytes": 144413,
+    "mjs_gzip_bytes": 26370
   }
 }
