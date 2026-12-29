@@ -73,12 +73,15 @@ test("c14n: empty attribute value is preserved with double quotes", async () => 
 });
 
 test("c14n: exclusive mode omits unused namespace declarations", async () => {
+  // The unprefixed <r> visibly utilizes the default namespace (exc-c14n
+  // §3), so xmlns="urn:d" stays; the unused prefixed declarations move
+  // down to the elements that use them.
   const doc =
     await load(`<r xmlns="urn:d" xmlns:a="urn:a" xmlns:b="urn:b"><a:e/><b:f/></r>`);
   try {
     assert.equal(
       await canonicalize(doc, { exclusive: true }),
-      `<r><a:e xmlns:a="urn:a"></a:e><b:f xmlns:b="urn:b"></b:f></r>`,
+      `<r xmlns="urn:d"><a:e xmlns:a="urn:a"></a:e><b:f xmlns:b="urn:b"></b:f></r>`,
     );
   } finally {
     await close(doc);
@@ -91,7 +94,7 @@ test("c14n: inclusiveNamespaces fold prefixes into exclusive output", async () =
   try {
     assert.equal(
       await canonicalize(doc, { exclusive: true, inclusiveNamespaces: ["a"] }),
-      `<r xmlns:a="urn:a"><a:e></a:e><b:f xmlns:b="urn:b"></b:f></r>`,
+      `<r xmlns="urn:d" xmlns:a="urn:a"><a:e></a:e><b:f xmlns:b="urn:b"></b:f></r>`,
     );
   } finally {
     await close(doc);
