@@ -14,7 +14,13 @@
   ],
   "scripts": {
     "build": "./build.sh",
-    "test": "node --test test/*.test.mjs test/test.mjs"
+    "test": "node --test test/*.test.mjs test/test.mjs",
+    "benchmark": "node --expose-gc benchmark/benchmark.mjs",
+    "size": "node scripts/wasm-size-check.mjs"
+  },
+  "devDependencies": {
+    "fast-xml-parser": "5.12.2",
+    "libxmljs": "1.0.11"
   },
   "license": "MIT",
   "repository": {

@@ -1,1 +1,4 @@
 node_modules/
+dist/
+benchmark-results*.json
+benchmark-results*.txt
