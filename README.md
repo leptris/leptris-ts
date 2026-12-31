@@ -18,7 +18,13 @@ await close(doc);
 ```
 
 - `load(xml)` — parse; malformed input throws `XmlError` with
-  `line`/`column` when the parser reports them.
+  `line`/`column` when the parser reports them. `load(xml, { strictWf:
+  true })` (also `loadSync`, alias `strict_wf`) turns on the engine's
+  strict XML 1.0/1.1 + Namespaces well-formedness validation
+  (`LEPTRIS_PARSE_STRICT_WF`, leptris#2607): unbound element/attribute
+  prefixes, reserved `xml`/`xmlns` declarations, duplicate
+  expanded-name attributes, QName lexical rules, illegal XML 1.0/1.1
+  characters; XML 1.1 prefix undeclaration `xmlns:p=""` is accepted.
 - `xml(doc)` — the engine's canonical serialization.
 - `xpath(doc, expr)` — XPath 1.0; nodesets yield the first node's
   string value, atomics their string form.

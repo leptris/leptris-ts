@@ -70,6 +70,15 @@ function requireInitialized() {
   if (!theMod) throw new Error("Call and await init() before using synchronous XML operations");
 }
 
+/* LEPTRIS_PARSE_* flag bits (src/include/leptris/types.h). */
+const PARSE_FLAG_STRICT_WF = 512;
+
+function parseFlagsCode(options) {
+  if (!options) return 0;
+  const strict = options.strictWf ?? options.strict_wf;
+  return strict ? PARSE_FLAG_STRICT_WF : 0;
+}
+
 function enc(s) {
   const bytes = new TextEncoder().encode(s);
   const buf = theMod._malloc(bytes.length + 1);
@@ -94,14 +103,20 @@ export async function version() {
 }
 
 /** Parse XML. Malformed input throws XmlError (line/column when
- * the parser reports them). Returns the document id. */
-export async function load(xml) {
+ * the parser reports them). Returns the document id.
+ *
+ * `options.strictWf` (or `strict_wf`) turns on the engine's
+ * LEPTRIS_PARSE_STRICT_WF validation (leptris#2607): XML 1.0/1.1 Char
+ * and Namespaces well-formedness (unbound prefixes, reserved xml/xmlns
+ * declarations, duplicate expanded-name attributes, QName lexical
+ * rules, XML 1.1 prefix undeclaration `xmlns:p=""`). */
+export async function load(xml, options) {
   await init();
-  return loadSync(xml);
+  return loadSync(xml, options);
 }
 
 /** Parse synchronously after awaiting init(). */
-export function loadSync(xml) {
+export function loadSync(xml, options = {}) {
   requireInitialized();
   const bytes = new TextEncoder().encode(xml);
   const buf = theMod._malloc(bytes.length + 1);
@@ -109,7 +124,10 @@ export function loadSync(xml) {
   theMod.HEAPU8.set(bytes, buf);
   theMod.HEAPU8[buf + bytes.length] = 0;
   try {
-    const id = theMod._leptris_wasm_load(buf, bytes.length);
+    const flags = parseFlagsCode(options);
+    const id = flags
+      ? theMod._leptris_wasm_load_flags(buf, bytes.length, flags)
+      : theMod._leptris_wasm_load(buf, bytes.length);
     if (id) return id;
   } finally {
     theMod._free(buf);

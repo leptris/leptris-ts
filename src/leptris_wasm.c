@@ -498,14 +498,22 @@ static int lw_slot(void) {
     return 0;
 }
 
-int leptris_wasm_load(const char* xml, size_t len) {
+/* Parse with LEPTRIS_PARSE_* flags (leptris:2607 strict WF: 512). The
+ * default entry keeps flags == 0. On failure returns 0 and the error
+ * channel (last_error / last_error_position) names the violation. */
+int leptris_wasm_load_flags(const char* xml, size_t len, int flags) {
     int id = lw_slot();
     if (!id) return 0;
     LeptrisStatus st = LEPTRIS_OK;
-    LeptrisDocument d = leptris_parse_string(xml, len, &st);
+    LeptrisDocument d =
+        leptris_parse_string_flags(xml, len, (LeptrisParseFlags)flags, &st);
     if (!d) return 0;
     lw_docs[id - 1] = d;
     return id;
+}
+
+int leptris_wasm_load(const char* xml, size_t len) {
+    return leptris_wasm_load_flags(xml, len, 0);
 }
 
 /* Serialize; NULL + the error channel on failure. */
