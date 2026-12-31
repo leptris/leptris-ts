@@ -383,3 +383,21 @@ the raw `{type:"error", text}` event stays reachable through the
 `pullNext` cursor. `xsltCompile` failures throw `XsltError`,
 `xqueryCompile` / `xqueryEval` failures throw `XqueryError` (both
 extend `XmlError`).
+
+## Security, support and compliance
+
+- [SECURITY.md](SECURITY.md) — how to report a vulnerability (GitHub
+  private vulnerability reporting), the CRA-aligned response targets
+  (24 h acknowledgement / 72 h triage / 1 month fix for severe or
+  memory-safety reports) and the supported-version policy.
+- [SUPPORT.md](SUPPORT.md) — support window (at least 5 years per
+  release line), patch-only cadence, engine rides and the end-of-life
+  policy.
+- **SBOM**: every release attaches a CycloneDX 1.5 `sbom.cdx.json` (the
+  npm package plus the pinned engine version), generated deterministically
+  and offline by `.github/scripts/sbom.py` via `.github/workflows/sbom.yml`.
+- Engine policy: [SECURITY.md](https://github.com/leptris/leptris/blob/main/SECURITY.md),
+  [MEMORY-SAFETY.md](https://github.com/leptris/leptris/blob/main/docs/MEMORY-SAFETY.md)
+  and [REPRODUCIBLE-BUILDS.md](https://github.com/leptris/leptris/blob/main/docs/REPRODUCIBLE-BUILDS.md)
+  in the engine repository.
+
