@@ -1,0 +1,37 @@
+# The release rehearsal lane (leptris/.github issue #2): `publish: false`
+# runs the whole shared matrix (plan, build-test across the SSOT node x
+# os matrix, zero-warning gate, npm test) with no npm publish, no tag,
+# no release. Fires on every PR that touches the release machinery or
+# the package sources; can also be dispatched by hand on a branch.
+name: release-dryrun
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/release*.yml'
+      - '.github/workflows/publish.yml'
+      - '.github/workflows/wasm-smoke.yml'
+      - 'leptris-runtime.toml'
+      - 'package.json'
+      - 'build.sh'
+      - 'src/**'
+      - 'test/**'
+      - 'scripts/**'
+      - 'benchmark/**'
+  workflow_dispatch:
+
+concurrency:
+  group: release-dryrun-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  release:
+    uses: leptris/.github/.github/workflows/npm-wasm-release.yml@main
+    with:
+      ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      publish: false
+    secrets: inherit

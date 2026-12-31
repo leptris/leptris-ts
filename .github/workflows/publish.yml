@@ -1,59 +1,39 @@
-name: Publish to npm
+# The leptris-ts release train (leptris/.github issue #2): the shared
+# org npm-wasm-release workflow owns the plan, the node x os build-test
+# matrix from leptris-runtime.toml, npm Trusted Publishing (OIDC) and
+# the v<package_version> tag + GitHub release.
+#
+# The FILE stays named publish.yml on purpose: npm Trusted Publishing
+# validates the CALLING workflow's filename (docs.npmjs.com
+# trusted-publishers), and the package's trusted publisher on npmjs.com
+# is registered to leptris/leptris-ts + publish.yml. The workflow NAME
+# is `release` so the wasm-smoke caller's `workflows: [release]` matches
+# this run. Contract: docs/runtime-native-release.md in leptris/.github;
+# the SSOT (engine pin, node matrix, emsdk) is leptris-runtime.toml.
+name: release
 
 on:
-  push:
-    tags: ["v*"]
   workflow_dispatch:
+  # auto-release: a version bump landing on main IS the decision
+  push:
+    branches: [main]
+    paths: ['package.json', 'leptris-runtime.toml']
 
-# One publish at a time; an already-published version is skipped by
-# the guard below, so a duplicate dispatch is a no-op instead of an
-# E409 failure.
+# One global release group, cancel-in-progress: false — a duplicate
+# queues behind an in-flight publish instead of cancelling it.
 concurrency:
-  group: npm-publish
+  group: release
   cancel-in-progress: false
 
-# npm trusted publishing: the workflow authenticates via the OIDC
-# id-token (no NPM_TOKEN secret). The package's publisher settings on
-# npmjs.com must register exactly:
-#   owner/repository: leptris/leptris-ts   workflow: publish.yml
-# (no environment claim — the repo's protection rules gate the
-# workflow; provenance rides the same id-token).
 permissions:
-  contents: read
+  contents: write
   id-token: write
+  actions: read
 
 jobs:
-  publish:
-    runs-on: ubuntu-latest
-    environment: npm
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          registry-url: https://registry.npmjs.org
-      # Node 22 bundles npm 10.x; trusted publishing needs npm >= 11.5.1.
-      - name: npm CLI for trusted publishing
-        run: npm install -g npm@^11
-      - name: Engine sources (pinned release)
-        run: git clone --depth 1 --branch "v${ENGINE_VERSION}" https://github.com/leptris/leptris.git leptris
-        env:
-          ENGINE_VERSION: "1.10.32"
-      - uses: mymindstorm/setup-emsdk@v14
-        with:
-          version: 3.1.74
-      - name: Build
-        run: ENGINESRC=$GITHUB_WORKSPACE/leptris/src ./build.sh
-      - name: Test
-        run: node --test test/test.mjs
-      - name: Skip if already published
-        id: published
-        run: |
-          v=$(node -p "require('./package.json').version")
-          if npm view "leptris@$v" version >/dev/null 2>&1; then
-            echo "leptris@$v is already on npm — nothing to publish"
-            echo "skip=1" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Publish
-        if: steps.published.outputs.skip != '1'
-        run: npm publish --provenance --access public
+  release:
+    uses: leptris/.github/.github/workflows/npm-wasm-release.yml@main
+    with:
+      ref: ''
+      publish: true
+    secrets: inherit

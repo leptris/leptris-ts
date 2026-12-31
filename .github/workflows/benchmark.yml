@@ -35,13 +35,25 @@ jobs:
           # builds/installs cleanly on both runners.
           node-version: 22
           cache: npm
+      # The engine pin and the emsdk version come from the runtime SSOT
+      # (leptris-runtime.toml) — the benchmark lane carries no literal of
+      # its own to drift (leptris/.github issue #2).
+      - name: Runtime SSOT (engine pin + emsdk)
+        id: ssot
+        run: |
+          ev=$(awk -F'"' '/^engine_version[[:space:]]*=/{print $2; exit}' leptris-runtime.toml)
+          es=$(awk -F'"' '/^emsdk[[:space:]]*=/{print $2; exit}' leptris-runtime.toml)
+          [ -n "$ev" ] && [ -n "$es" ] || {
+            echo "::error::leptris-runtime.toml has no engine_version/emsdk"; exit 1; }
+          echo "engine_version=$ev" >> "$GITHUB_OUTPUT"
+          echo "emsdk=$es" >> "$GITHUB_OUTPUT"
       - name: Engine sources (pinned release)
         run: git clone --depth 1 --branch "v${ENGINE_VERSION}" https://github.com/leptris/leptris.git leptris
         env:
-          ENGINE_VERSION: "1.10.32"
-      - uses: mymindstorm/setup-emsdk@v14
+          ENGINE_VERSION: ${{ steps.ssot.outputs.engine_version }}
+      - uses: mymindstorm/setup-emsdk@v16
         with:
-          version: 3.1.74
+          version: ${{ steps.ssot.outputs.emsdk }}
       - name: Build (zero-warning gate)
         run: |
           ENGINESRC=$GITHUB_WORKSPACE/leptris/src ./build.sh 2>&1 | tee build.log
