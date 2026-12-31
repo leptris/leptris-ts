@@ -65,6 +65,13 @@ jobs:
         run: npm run size
       - name: Install benchmark dependencies
         run: npm ci
+      # libxmljs 1.0.11 has no Node 24 build (its nan target fails to
+      # compile against Node 24's V8 API) — that is why this lane pins
+      # Node 22. It is installed here rather than listed as a
+      # devDependency so the shared release/CI lanes' `npm install` on
+      # Node 24 never tries to build it.
+      - name: Install libxmljs competitor (Node 22 only)
+        run: npm install --no-save --no-package-lock --no-audit --no-fund libxmljs@1.0.11
       - name: Run benchmark matrix
         run: |
           node --expose-gc benchmark/benchmark.mjs \
