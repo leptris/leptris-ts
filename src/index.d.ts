@@ -28,9 +28,21 @@ export class XqueryError extends XmlError {
   name: "XqueryError";
 }
 
+/** Parse options (leptris#2607). */
+export interface ParseOptions {
+  /** Strict XML 1.0/1.1 + Namespaces well-formedness validation
+   * (LEPTRIS_PARSE_STRICT_WF): rejects unbound prefixes, reserved
+   * xml/xmlns declarations, duplicate expanded-name attributes, bad
+   * QName lexemes, illegal XML 1.0/1.1 characters; accepts XML 1.1
+   * prefix undeclaration `xmlns:p=""`. */
+  strictWf?: boolean;
+  /** Snake-case alias of `strictWf`. */
+  strict_wf?: boolean;
+}
+
 /** Parse XML. Malformed input throws XmlError with line/column.
  * Returns the document id. */
-export function load(xml: string): Promise<number>;
+export function load(xml: string, options?: ParseOptions): Promise<number>;
 
 /** Serialize a document to XML (the engine's canonical emit). */
 export function xml(id: number): Promise<string>;
@@ -123,7 +135,7 @@ export type XmlNode = XmlElement | XmlText | XmlInstruction | XmlEntityReference
 /** Document element only, not the prolog/epilog; valid after close(doc). */
 export function tree(id: number): Promise<XmlElement>;
 /** All Sync functions require one successful await init() first. */
-export function loadSync(xml: string): number;
+export function loadSync(xml: string, options?: ParseOptions): number;
 export function closeSync(id: number): void;
 export function treeSync(id: number): XmlElement;
 
