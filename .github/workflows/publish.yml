@@ -37,3 +37,13 @@ jobs:
       ref: ''
       publish: true
     secrets: inherit
+
+  # Release SBOM (#2613): attach the CycloneDX 1.5 SBOM to the GitHub
+  # release once the package version is published (tag = the shared
+  # workflow's `tag` output, v<package_version>).
+  sbom:
+    needs: release
+    if: needs.release.outputs.published == 'true'
+    uses: ./.github/workflows/sbom.yml
+    with:
+      tag: ${{ needs.release.outputs.tag }}
