@@ -1,0 +1,22 @@
+# leptris-runtime.toml — the runtime SSOT (leptris/.github issue #2;
+# docs/runtime-native-release.md in leptris/.github).
+#
+# The shared org workflows (npm-wasm-release.yml / npm-wasm-smoke.yml)
+# read engine_repo, engine_version, package_version and the [ts] table
+# through their plan job; no workflow, build.sh or CI file carries a
+# second engine pin or matrix. leptris/.github#2 / issue #10's parity
+# caller pins engine_ref to engine_version below.
+
+engine_repo = "leptris/leptris"   # the C engine repo (owner/name)
+engine_version = "1.10.32"        # the engine tag the build pins (v1.10.32)
+package_version = "0.1.139"       # the published npm version (package.json)
+runtime = "ts"                    # python | rust | ts
+
+[ts]
+node = ["20", "22", "24"]         # CI + smoke matrix; highest = publish node (npm >= 11.5.1)
+emsdk = "3.1.74"                  # emscripten version every lane installs
+# ubuntu + macos: the set leptris-ts CI has always run (the package test
+# script globs test/*.test.mjs, which Windows cmd.exe does not expand).
+os = ["ubuntu-latest", "macos-latest"]
+engine_version_fn = "version"     # named export returning the engine version string
+setup_emsdk = "v16"               # mymindstorm/setup-emsdk pin (drift-asserted)
