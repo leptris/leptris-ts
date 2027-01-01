@@ -1,7 +1,7 @@
 {
-  "description": "Raw byte budget for dist/leptris.wasm (emcc -O3, emsdk 3.1.74). 5% headroom over the recorded engine-1.10.25 baseline; raise it deliberately in the PR that justifies the growth.",
+  "description": "Raw byte budget for dist/leptris.wasm (emcc -O3, emsdk 3.1.74). 5% headroom over the recorded baseline; raised deliberately for engine 1.10.34 (wasm 1,681,828 B: structural index API, batch-create, strict-WF validation, XPath 4.0/F&O 4.0 functions, C14N 1.1/XInclude 1.1, element-index perf) — budget = measured + 5%.",
   "wasm_path": "dist/leptris.wasm",
-  "budget_bytes": 1411340,
+  "budget_bytes": 1765920,
   "baseline": {
     "engine_version": "1.10.25",
     "package_version": "0.1.132",
