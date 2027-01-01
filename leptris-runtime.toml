@@ -8,8 +8,8 @@
 # caller pins engine_ref to engine_version below.
 
 engine_repo = "leptris/leptris"   # the C engine repo (owner/name)
-engine_version = "1.10.32"        # the engine tag the build pins (v1.10.32)
-package_version = "0.1.139"       # the published npm version (package.json)
+engine_version = "1.10.33"        # the engine tag the build pins (v1.10.33)
+package_version = "0.1.140"       # the published npm version (package.json)
 runtime = "ts"                    # python | rust | ts
 
 [ts]
