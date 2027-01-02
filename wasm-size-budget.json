@@ -1,7 +1,7 @@
 {
-  "description": "Raw byte budget for dist/leptris.wasm (emcc -O3, emsdk 3.1.74). 5% headroom over the recorded baseline; raised deliberately for engine 1.10.39 (wasm 2,451,442 B: Xalan/EXSLT aliases + extension-instruction/output-sink registries, QT4 slices 25-28 including CSV/map/decimal-format, strict-WF entity/DTD checks, structural-index segments and 64-bit offset accessors, small-doc parse/serialize/SAX/XPath levers) — budget = measured + 5%.",
+  "description": "Raw byte budget for dist/leptris.wasm (emcc -O3, emsdk 3.1.74). 5% headroom over the recorded baseline; raised deliberately for engine 1.10.46 (wasm 2,592,365 B: QT4 slices 32-42 F&O 4.0 function families, XPath 4.0 QName/type/collation support, exact decimal sum and full Unicode SpecialCasing uppercase) — budget = measured + 5%.",
   "wasm_path": "dist/leptris.wasm",
-  "budget_bytes": 2574014,
+  "budget_bytes": 2721984,
   "baseline": {
     "engine_version": "1.10.25",
     "package_version": "0.1.132",
